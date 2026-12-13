@@ -23,6 +23,30 @@
        (contains? valid-compare-ops (first pred))
        (number? (second pred))))
 
+(defn- validate-score-pred
+  [pred path-label]
+  (cond
+    (valid-comparison-pred? pred)
+    []
+
+    (map? pred)
+    (if (empty? pred)
+      [(str path-label " cannot be an empty map")]
+      (let [allowed-keys #{:score :confidence}
+            unknown (remove allowed-keys (keys pred))]
+        (cond-> []
+          (seq unknown)
+          (conj (str path-label " has unknown keys: " (pr-str (vec unknown))))
+
+          (and (contains? pred :score) (not (valid-comparison-pred? (:score pred))))
+          (conj (str path-label " :score must be a comparison vector like [:< 3.5]"))
+
+          (and (contains? pred :confidence) (not (valid-comparison-pred? (:confidence pred))))
+          (conj (str path-label " :confidence must be a comparison vector like [:>= 0.80]")))))
+
+    :else
+    [(str path-label " must be a comparison vector like [:< 3.5] or a map with :score and/or :confidence")]))
+
 (defn- validate-choice-pred
   [pred path-label option-keys]
   (cond
@@ -104,6 +128,21 @@
               (validate-choice-pred (second args) path-label (set (keys (:options q))))))
           [(str path-label " :choice expects [:choice :question-id {...}]")])
 
+        (= op :score)
+        (if (and (= 2 (count args)) (keyword? (first args)))
+          (let [q-id (first args)
+                q (get questions q-id)]
+            (cond
+              (nil? q)
+              [(str path-label " references unknown question " (pr-str q-id))]
+
+              (not= :score (:type q))
+              [(str path-label " :score predicate targets non-score question " (pr-str q-id))]
+
+              :else
+              (validate-score-pred (second args) path-label)))
+          [(str path-label " :score expects [:score :question-id {:score ... :confidence ...}]")])
+
         :else
         [(str path-label " has unknown operator " (pr-str op))]))))
 
@@ -173,11 +212,11 @@
                              (not (every? non-blank-string? levels)))
                          (conj (str label " :levels must be a sequence of 2-10 non-blank strings"))
 
-                         (and (contains? q :warn) (not (valid-comparison-pred? (:warn q))))
-                         (conj (str label " :warn must be a comparison vector like [:< 3.5]"))
+                         (contains? q :warn)
+                         (into (validate-score-pred (:warn q) (str label " :warn")))
 
-                         (and (contains? q :fail) (not (valid-comparison-pred? (:fail q))))
-                         (conj (str label " :fail must be a comparison vector like [:< 2.0]")))]
+                         (contains? q :fail)
+                         (into (validate-score-pred (:fail q) (str label " :fail"))))]
               {:question (assoc q :levels (vec levels)) :errors errs})
 
             :choice

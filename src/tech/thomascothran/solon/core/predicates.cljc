@@ -39,13 +39,32 @@
            (boolean (compare-number conf (:confidence pred)))
            true))))
 
+(defn match-score-predicate?
+  "Evaluate a :score predicate (shorthand [op threshold] or map {:score :confidence})
+   against a :score answer."
+  [answer pred]
+  (when (and answer pred)
+    (cond
+      (vector? pred)
+      (boolean (compare-number (:score answer) pred))
+
+      (map? pred)
+      (and (if (contains? pred :score)
+             (boolean (compare-number (:score answer) (:score pred)))
+             true)
+           (if (contains? pred :confidence)
+             (boolean (compare-number (:confidence answer) (:confidence pred)))
+             true))
+
+      :else false)))
+
 (defn match-question-predicate?
   "Evaluate an inline :warn or :fail predicate against a question's normalized answer."
   [question answer pred]
   (when (and answer pred)
     (case (:type question)
       :noul   (boolean (compare-number (:noul answer) pred))
-      :score  (boolean (compare-number (:score answer) pred))
+      :score  (boolean (match-score-predicate? answer pred))
       :choice (boolean (match-choice-predicate? answer pred))
       false)))
 
@@ -58,7 +77,7 @@
     nil))
 
 (defn eval-verdict-expr
-  "Evaluate a compound :verdict expression (:and, :or, :not, numeric comparisons, :choice)
+  "Evaluate a compound :verdict expression (:and, :or, :not, numeric comparisons, :choice, :score)
    against the full answers map for a rule."
   [answers expr]
   (when (and (vector? expr) (seq expr))
@@ -70,6 +89,8 @@
         :not (not (eval-verdict-expr answers (first args)))
         :choice (let [[q-id choice-pred] args]
                   (boolean (match-choice-predicate? (get answers q-id) choice-pred)))
+        :score  (let [[q-id score-pred] args]
+                  (boolean (match-score-predicate? (get answers q-id) score-pred)))
         ;; Numeric comparison: [op :q-id threshold]
         (let [[q-id threshold] args
               ans (get answers q-id)]

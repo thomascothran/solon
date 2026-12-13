@@ -26,17 +26,53 @@
                (set (map (juxt :question-id :severity) findings))))))))
 
 (deftest score-predicate-test
-  (let [rule {:id :clarity
-              :questions
-              {:domain-clarity {:type :score
-                                :ask "Clarity?"
-                                :levels ["1" "2" "3" "4" "5"]
-                                :warn [:< 3.5]
-                                :fail [:< 2.0]}}}
-        target {:path "src/rules.clj" :scope :file}]
-    (is (= [] (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 4.2}})))
-    (is (= [:warn] (mapv :severity (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 2.8}}))))
-    (is (= [:fail] (mapv :severity (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 1.5}}))))))
+  (let [target {:path "src/rules.clj" :scope :file}]
+    (testing "shorthand numeric vector predicates"
+      (let [rule {:id :clarity
+                  :questions
+                  {:domain-clarity {:type :score
+                                    :ask "Clarity?"
+                                    :levels ["1" "2" "3" "4" "5"]
+                                    :warn [:< 3.5]
+                                    :fail [:< 2.0]}}}]
+        (is (= [] (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 4.2}})))
+        (is (= [:warn] (mapv :severity (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 2.8}}))))
+        (is (= [:fail] (mapv :severity (predicates/evaluate-rule rule target {:domain-clarity {:type :score :score 1.5}}))))))
+
+    (testing "map predicates gating :warn on moderate confidence and :fail on higher confidence"
+      (let [rule {:id :clarity-tiered-confidence
+                  :questions
+                  {:domain-clarity {:type :score
+                                    :ask "Clarity?"
+                                    :levels ["1" "2" "3" "4" "5"]
+                                    :warn {:score [:< 3.0] :confidence [:>= 0.50]}
+                                    :fail {:score [:< 3.0] :confidence [:>= 0.80]}}}}]
+        (is (= [] (predicates/evaluate-rule rule target
+                                            {:domain-clarity {:type :score :score 2.2 :confidence 0.40}}))
+            "Low score with too-low confidence does not trip gate")
+        (is (= [] (predicates/evaluate-rule rule target
+                                            {:domain-clarity {:type :score :score 2.2}}))
+            "Missing confidence does not trip confidence-gated predicate")
+        (is (= [:warn] (mapv :severity
+                             (predicates/evaluate-rule rule target
+                                                       {:domain-clarity {:type :score :score 2.2 :confidence 0.65}}))))
+        (is (= [:fail] (mapv :severity
+                             (predicates/evaluate-rule rule target
+                                                       {:domain-clarity {:type :score :score 2.2 :confidence 0.90}})))
+            ":fail takes precedence over :warn at higher confidence")))
+
+    (testing "confidence-only map predicate on :score"
+      (let [rule {:id :uncertain-score
+                  :questions
+                  {:domain-clarity {:type :score
+                                    :ask "Clarity?"
+                                    :levels ["1" "2" "3" "4" "5"]
+                                    :warn {:confidence [:< 0.60]}}}}]
+        (is (= [:warn] (mapv :severity
+                             (predicates/evaluate-rule rule target
+                                                       {:domain-clarity {:type :score :score 4.5 :confidence 0.45}}))))
+        (is (= [] (predicates/evaluate-rule rule target
+                                            {:domain-clarity {:type :score :score 4.5 :confidence 0.85}})))))))
 
 (deftest choice-predicate-test
   (let [rule {:id :slice
@@ -107,4 +143,22 @@
                                          {:does-io {:type :noul :noul 0.95}
                                           :logging-only {:type :noul :noul 0.10}})]
         (is (= 1 (count fs)))
-        (is (= :fail (:severity (first fs))))))))
+        (is (= :fail (:severity (first fs))))))
+
+    (testing "compound :verdict with :score confidence predicates"
+      (let [score-rule {:id :clarity-and-sql
+                        :questions {:sql {:type :noul :ask "SQL?"}
+                                    :clarity {:type :score :ask "Clarity?" :levels ["1" "2" "3" "4" "5"]}}
+                        :verdict {:warn [:and [:>= :sql 0.50] [:score :clarity {:score [:< 3.0] :confidence [:>= 0.55]}]]
+                                  :fail [:and [:>= :sql 0.80] [:score :clarity {:score [:< 3.0] :confidence [:>= 0.85]}]]}}]
+        (is (= [] (predicates/evaluate-rule score-rule target
+                                            {:sql {:type :noul :noul 0.90}
+                                             :clarity {:type :score :score 2.0 :confidence 0.40}})))
+        (is (= [:warn] (mapv :severity
+                             (predicates/evaluate-rule score-rule target
+                                                       {:sql {:type :noul :noul 0.85}
+                                                        :clarity {:type :score :score 2.0 :confidence 0.70}}))))
+        (is (= [:fail] (mapv :severity
+                             (predicates/evaluate-rule score-rule target
+                                                       {:sql {:type :noul :noul 0.90}
+                                                        :clarity {:type :score :score 2.0 :confidence 0.92}}))))))))

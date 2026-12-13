@@ -72,4 +72,49 @@
                            :verdict {:fail [:>= :nonexistent 0.8]}}]})
                nil
                (catch clojure.lang.ExceptionInfo e e))]
-      (is (= :solon/invalid-config (:type (ex-data ex)))))))
+      (is (= :solon/invalid-config (:type (ex-data ex))))))
+
+  (testing ":score map predicates (inline and in :verdict) validate valid and invalid forms"
+    (let [valid (config/resolve-config
+                  {:rules [{:id :score-inline
+                            :files ["src/**/*.clj"]
+                            :questions {:clarity {:type :score
+                                                  :ask "Clarity?"
+                                                  :levels ["Low" "Mid" "High"]
+                                                  :warn {:score [:< 2.5] :confidence [:>= 0.50]}
+                                                  :fail {:score [:< 2.5] :confidence [:>= 0.80]}}}}
+                           {:id :score-verdict
+                            :files ["src/**/*.clj"]
+                            :questions {:clarity {:type :score
+                                                  :ask "Clarity?"
+                                                  :levels ["Low" "Mid" "High"]}
+                                        :sql {:type :noul :ask "SQL?"}}
+                            :verdict {:warn [:score :clarity {:confidence [:< 0.50]}]
+                                      :fail [:and
+                                             [:>= :sql 0.80]
+                                             [:score :clarity {:score [:< 2.0] :confidence [:>= 0.75]}]]}}]})]
+      (is (= 2 (count (:rules valid)))))
+
+    (doseq [bad-cfg [{:rules [{:id :empty-score-map
+                               :files ["src/**/*.clj"]
+                               :questions {:q {:type :score :ask "Q?" :levels ["A" "B"] :warn {}}}}]}
+                     {:rules [{:id :unknown-score-key
+                               :files ["src/**/*.clj"]
+                               :questions {:q {:type :score :ask "Q?" :levels ["A" "B"] :fail {:p [:>= 0.8]}}}}]}
+                     {:rules [{:id :bad-score-conf
+                               :files ["src/**/*.clj"]
+                               :questions {:q {:type :score :ask "Q?" :levels ["A" "B"] :fail {:confidence 0.8}}}}]}
+                     {:rules [{:id :verdict-score-on-noul
+                               :files ["src/**/*.clj"]
+                               :questions {:q {:type :noul :ask "Q?"}}
+                               :verdict {:fail [:score :q {:score [:< 2.0]}]}}]}
+                     {:rules [{:id :verdict-score-unknown-q
+                               :files ["src/**/*.clj"]
+                               :questions {:q {:type :score :ask "Q?" :levels ["A" "B"]}}
+                               :verdict {:fail [:score :missing {:score [:< 2.0]}]}}]}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))

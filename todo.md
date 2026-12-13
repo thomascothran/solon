@@ -1,6 +1,6 @@
 # Solon TODO
 
-Remaining planned work beyond the current file-scoped declarative slice (config, gitignore selectors, `:noul`/`:score`/`:choice` + `:catalogs`, modular Pavlov engine, `pavlov-ai` integration, SHA-256 disk cache, terminal/Markdown/EDN/JSON reporters, CLI, `api.clj`, `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
+Remaining planned work beyond the shipped file-scoped engine (declarative `solon.edn` config, `:catalogs`, gitignore selectors, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine, `pavlov-ai` integration, SHA-256 disk cache, file-level Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters, CLI, `api.clj`, `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
 
 ## Settled Decisions
 
@@ -8,7 +8,8 @@ Remaining planned work beyond the current file-scoped declarative slice (config,
 - **Provider abstraction:** Powered by `tech.thomascothran/pavlov-ai` (`ai/make-handler` + `pavlov.io/make-subscriber!`) with Malli-validated answers and Cognitect anomalies, supporting `:openrouter-decisions`, `:typesafe-decisions`, and `:solon/mock` (plus `--dry-run`) through one uniform non-blocking event seam.
 - **Reusable catalogs:** Dedicated `:catalogs` map in `solon.edn` (e.g., `:catalogs {:domains {...}}`), referenced from `:choice` questions via `:options :domains`.
 - **CLI exit codes:** `0` for `:pass` and `:warn` (`--strict` promotes `:warn` to `1`), `1` for `:fail`, `2` for config, git, or runtime errors.
-- **Git scoping flags:** `--commit <ref>` (reads at `<ref>`), `--diff <A..B | A...B | ref>` (reads at right-hand ref for ranges, or working tree + untracked for a single ref), `--base <ref>` (committed PR diff `<ref>...HEAD`, composable with `--working` for branch + local WIP), `--working` (uncommitted changes vs `HEAD` + untracked), and `--staged` (staged index via `git show :<path>`).
+- **Git scoping flags:** `--commit <ref>` (reads at `<ref>`), `--diff <A..B | A...B | ref>` (reads at right-hand ref for ranges, or working tree + untracked for a single ref), `--base <ref>` (committed PR diff `<ref>...HEAD`, composable with `--working` for branch + local WIP), `--working` (uncommitted changes vs `HEAD` + untracked), and `--staged` (staged index via `git cat-file blob :<path>`).
+- **Tiered confidence predicates:** `:noul` supports numeric thresholds, `:choice` supports `{:is :not :in :p :confidence}`, and `:score` supports both shorthand numeric vectors (`[:< 3.5]`) and map predicates (`{:score [:< 3.0] :confidence [:>= 0.80]}`) inline and inside compound `:verdict` expressions; `:fail` always takes precedence over `:warn`.
 - **Portability:** Pure `.cljc` core (no JVM-only APIs) behind thin Babashka/JVM host adapters so Squint JS remains viable later.
 
 ---
@@ -22,7 +23,15 @@ Remaining planned work beyond the current file-scoped declarative slice (config,
 
 ---
 
-## Milestone 3 — Clojure Extractor, Fact Model & Symbol-Level Scopes
+## Milestone 3 — `:score` Confidence Gating & Predicate Ergonomics
+
+- [x] Extend `:score` question `:warn`/`:fail` predicates in `core/config.cljc` and `core/predicates.cljc` to accept map predicates with `:score` and `:confidence` (e.g., `{:score [:< 3.0] :confidence [:>= 0.80]}`) while keeping shorthand numeric vectors (`[:< 3.0]`) backwards-compatible
+- [x] Support `:score` map predicates inside compound `:verdict` expressions (`[:score :q-id {:score [:< 3.0] :confidence [:>= 0.80]}]`), matching `:choice` ergonomics
+- [x] **Verify:** Unit tests in `core/config_test.clj` and `core/predicates_test.clj` covering shorthand + map predicates, `:fail` precedence over `:warn`, compound `:verdict` confidence gating, and invalid predicate validation errors
+
+---
+
+## Milestone 4 — Clojure Extractor, Fact Model & Symbol-Level Scopes
 
 - [ ] Implement `core/facts.cljc` — normalized codebase fact schema and extractor capability declarations
 - [ ] Implement `extractor/clojure.clj` using `clj-kondo` (namespace/require graph, var defs/usages, call graph, line/column locations) + `edamame`/`rewrite-clj` (exact AST & source slices)
@@ -31,7 +40,7 @@ Remaining planned work beyond the current file-scoped declarative slice (config,
 
 ---
 
-## Milestone 4 — Deterministic Rules, Transitive Graph Rules & Plugin Seam
+## Milestone 5 — Deterministic Rules, Transitive Graph Rules & Plugin Seam
 
 - [ ] Implement deterministic rules (e.g., module encapsulation: `domain/*/**` private to `domain/*`, require boundary enforcement)
 - [ ] Implement hybrid transitive graph rules (classify direct DB/I/O via decision model, propagate reachability deterministically through the require/call graph)
@@ -41,7 +50,7 @@ Remaining planned work beyond the current file-scoped declarative slice (config,
 
 ---
 
-## Milestone 5 — Standalone CLI Packaging, Additional Providers & Built-In Presets
+## Milestone 6 — Standalone CLI Packaging, Additional Providers & Built-In Presets
 
 - [ ] Package Solon for convenient standalone CLI installation (e.g., `bbin` / executable entrypoint) so `solon` can be invoked directly from any repository
 - [ ] Extend `pavlov-ai` provider presets/config for additional local or chat/CLI decision backends as needed
@@ -50,7 +59,7 @@ Remaining planned work beyond the current file-scoped declarative slice (config,
 
 ---
 
-## Milestone 6 (Future Phase) — Extra Context, Cross-File Rules & Squint Portability
+## Milestone 7 (Future Phase) — Extra Context, Cross-File Rules & Squint Portability
 
 - [ ] Design and implement extra background context separate from target `:scope` (e.g., reviewing `:public-fn` in light of its enclosing namespace, or pairing `domain/*.clj` with `domain/**/schema.clj` for schema-backed entity consistency)
 - [ ] Update `docs/design.md` with settled contracts (git-scoping LSC, bthread event taxonomy, provider/cache contracts, findings/policy contracts) and Phase 2 extra-context / cross-file rule specifications
