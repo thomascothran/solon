@@ -158,6 +158,21 @@
         (finally
           (fs/delete-tree tmp-cache)))))
 
+  (testing "CLI parse-args handles git scope flags and rejects invalid combinations"
+    (is (= "HEAD" (:commit (cli/parse-args ["--commit" "HEAD"]))))
+    (is (= "main...HEAD" (:diff (cli/parse-args ["--diff" "main...HEAD"]))))
+    (is (= {:base "main" :working? true}
+           (select-keys (cli/parse-args ["--base" "main" "--working"]) [:base :working?])))
+    (is (true? (:staged? (cli/parse-args ["--staged"]))))
+    (doseq [bad-args [["--commit"]
+                      ["--commit" "--staged"]
+                      ["--commit" "HEAD" "--working"]
+                      ["--base" "main" "--staged"]
+                      ["--working" "--staged"]]]
+      (let [ex (try (cli/parse-args bad-args) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected cli-error for " bad-args))
+        (is (= :solon/cli-error (:type (ex-data ex)))))))
+
   (testing "bad flag or missing config exits 2"
     (is (= 2 (:exit-code (capture-cli ["--unknown-flag"]))))
     (is (= 2 (:exit-code (capture-cli ["--root" "nonexistent-dir-xyz"]))))))

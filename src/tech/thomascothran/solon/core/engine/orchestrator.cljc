@@ -95,17 +95,19 @@
 
 (defn make-policy-routing-bthread
   "Wait for all units to settle, then request policy routing."
-  [strict?]
-  (b/scenario
-   [{:wait-on #{:solon/units-settled} :hot true}
-    (fn [{:keys [event]}]
-      {:bid {:request #{{:type :solon/route-policy
-                         :findings (:findings event)
-                         :errors (:errors event)
-                         :evaluated-units (:evaluated-units event)
-                         :skipped-units (:skipped-units event)
-                         :strict? strict?}}
-             :hot true}})]))
+  ([strict?] (make-policy-routing-bthread strict? nil))
+  ([strict? git-scope]
+   (b/scenario
+    [{:wait-on #{:solon/units-settled} :hot true}
+     (fn [{:keys [event]}]
+       {:bid {:request #{(cond-> {:type :solon/route-policy
+                                  :findings (:findings event)
+                                  :errors (:errors event)
+                                  :evaluated-units (:evaluated-units event)
+                                  :skipped-units (:skipped-units event)
+                                  :strict? strict?}
+                           git-scope (assoc :git-scope git-scope))}
+              :hot true}})])))
 
 (defn make-report-and-complete-bthread
   "Wait for policy routing, request report formatting, then emit terminal :solon/run-completed."
@@ -127,10 +129,10 @@
 
 (defn make-run-bthreads
   "Construct the collaborating bthreads for a single Solon run from :solon/run-started."
-  [{:keys [config root dry-run? strict?]}]
+  [{:keys [config root dry-run? strict? git-scope]}]
   {::fact-extraction     (make-fact-extraction-bthread config root)
    ::unit-dispatch       (make-unit-dispatch-bthread config (boolean dry-run?))
-   ::policy-routing      (make-policy-routing-bthread (boolean strict?))
+   ::policy-routing      (make-policy-routing-bthread (boolean strict?) git-scope)
    ::report-and-complete (make-report-and-complete-bthread config)})
 
 (defn make-run-orchestrator

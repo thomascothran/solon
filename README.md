@@ -10,6 +10,89 @@ Solon bridges that gap using a strict division of labor:
 
 ---
 
+## Usage
+
+### CLI
+
+Run Solon with Babashka (`bb solon`) or JVM Clojure (`clj -M:solon`):
+
+```bash
+# Preview matched rules/files without calling decision models
+bb solon --root examples/basic --dry-run
+
+# Run against a project using OpenRouter or TypeSafe Decisions (uses OPENROUTER_API_KEY / TYPESAFE_API_KEY)
+bb solon --root . --provider openrouter
+
+# Run with deterministic mock responses (useful for local verification and tests)
+bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn
+
+# Emit Markdown (for PR comments), EDN, or JSON (for agents/tooling)
+bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn --format markdown
+bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn --format json
+
+# Treat :warn verdicts as exit code 1; configure or bypass the SHA-256 disk cache
+bb solon --strict --cache-dir .solon-cache
+bb solon --no-cache
+```
+
+See [examples/basic/solon.edn](examples/basic/solon.edn) for a complete declarative rule configuration, and run `bb solon --help` for all flags.
+
+**Exit codes:** `0` for `:pass` (or `:warn` without `--strict`), `1` for `:fail` (or `:warn` with `--strict`), `2` for CLI usage, config, Git, or runtime errors.
+
+### Git-Scoped Checking (Commits, Diffs, PRs & Hooks)
+
+To evaluate only files affected by a Git reference, diff, branch, or staged index instead of scanning the whole repository, pass one of the Git scoping flags:
+
+| Flag | Use case | Affected files (non-deleted `ACMR`) | Content source |
+| :--- | :--- | :--- | :--- |
+| `--commit <ref>` | Audit a single commit (`HEAD`, SHA, root/merge commit) | Files touched by `<ref>` | Git object at `<ref>` |
+| `--diff <A..B>` / `<A...B>` | Compare two refs (`main..abc1234`, `main...HEAD`, `main..`) | `git diff` across the range | Right-hand Git object (`B`, or `HEAD` if omitted) |
+| `--diff <ref>` *(single ref)* | Everything changed vs `<ref>` in your working tree | `git diff <ref>` + untracked non-ignored files | Working tree on disk |
+| `--base <ref>` | Committed PR diff (exact GitHub PR semantics) | `<ref>...HEAD` merge-base diff | Git object at `HEAD` |
+| `--base <ref> --working` | Branch diff + local uncommitted edits before committing | Merge-base diff vs working tree + untracked files | Working tree on disk |
+| `--working` | Local uncommitted changes vs `HEAD` | `git diff HEAD` + untracked non-ignored files | Working tree on disk |
+| `--staged` | Pre-commit hook (staged index only) | `git diff --cached` | Git index (`:<path>`) |
+
+```bash
+# CI / PR gate: evaluate only committed branch changes since diverging from main
+bb solon --base main --format markdown
+
+# Local dev: branch changes plus uncommitted edits and new untracked files
+bb solon --base main --working
+
+# Audit a specific historical commit (unaffected by dirty working-tree edits)
+bb solon --commit abc1234
+
+# Pre-commit hook: evaluate exact staged contents from the Git index
+bb solon --staged --strict
+```
+
+- Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, `solon.edn :ignore`, and `--root` subdirectory scoping still apply.
+- Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
+- Active Git scope metadata is included in terminal, Markdown, EDN, and JSON reports.
+
+### Library API (Babashka / Clojure)
+
+Add Solon via `deps.edn` or `bb.edn` and invoke `tech.thomascothran.solon.api/check!`:
+
+```clojure
+(require '[tech.thomascothran.solon.api :as solon])
+
+;; Committed PR diff against main, rendered as EDN
+(solon/check! {:root "."
+               :base "main"
+               :format :edn})
+
+;; Equivalent Git scope options:
+;;   :commit "HEAD"
+;;   :diff "main...HEAD"
+;;   :base "main"            ; combine with :working? true for branch + local WIP
+;;   :working? true
+;;   :staged? true
+```
+
+---
+
 ## What Solon Can Check
 
 Solon supports both purely deterministic rules and hybrid rules that combine structural facts with calibrated probabilities from decision models:

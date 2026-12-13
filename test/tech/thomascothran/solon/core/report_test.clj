@@ -97,6 +97,21 @@
       (is (= 2 (count (:findings parsed))))
       (is (= "solon/context-budget-exceeded" (get-in parsed [:errors 0 :type])))))
 
+  (testing "all 4 formats include :git-scope metadata when present and omit it otherwise"
+    (let [scoped (policy/route {:findings [] :errors [] :evaluated-units [{}]}
+                               {:git-scope {:mode :base-working
+                                            :base "main"
+                                            :source :working-tree
+                                            :affected-files 3}})
+          unscoped (policy/route {:findings [] :errors [] :evaluated-units [{}]})]
+      (is (not (contains? (edn/read-string (report/format-edn unscoped)) :git-scope)))
+      (is (str/includes? (report/format-terminal scoped)
+                         "Scope: git base main + working tree (source: working-tree, affected files: 3)"))
+      (is (str/includes? (report/format-markdown scoped)
+                         "- **Scope:** `git base main + working tree` (source: `working-tree`, affected files: 3)"))
+      (is (= :base-working (get-in (edn/read-string (report/format-edn scoped)) [:git-scope :mode])))
+      (is (= "base-working" (get-in (json/read-str (report/format-json scoped)) [:git-scope :mode])))))
+
   (testing "format-report rejects unsupported format"
     (let [ex (try
                (report/format-report :yaml sample-fail-policy)

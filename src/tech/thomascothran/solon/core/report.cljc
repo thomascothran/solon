@@ -83,25 +83,61 @@
                  [(str u) ""]))
              units)))
 
+(defn- format-git-scope-label
+  [{:keys [mode ref range base]}]
+  (case mode
+    :commit       (str "git commit " ref)
+    :diff-range   (str "git diff " range)
+    :diff-working (str "git diff " ref " (working tree)")
+    :base         (str "git base " base)
+    :base-working (str "git base " base " + working tree")
+    :working      "git working tree"
+    :staged       "git staged index"
+    (str "git " (name (or mode :unknown)))))
+
+(defn- format-git-scope-terminal
+  [git-scope]
+  (let [source (:source git-scope)
+        affected (:affected-files git-scope)
+        meta-parts (cond-> []
+                     source (conj (str "source: " (name source)))
+                     (some? affected) (conj (str "affected files: " affected)))]
+    (str "Scope: " (format-git-scope-label git-scope)
+         (when (seq meta-parts)
+           (str " (" (str/join ", " meta-parts) ")")))))
+
+(defn- format-git-scope-markdown
+  [git-scope]
+  (let [source (:source git-scope)
+        affected (:affected-files git-scope)
+        meta-parts (cond-> []
+                     source (conj (str "source: `" (name source) "`"))
+                     (some? affected) (conj (str "affected files: " affected)))]
+    (str "- **Scope:** `" (format-git-scope-label git-scope) "`"
+         (when (seq meta-parts)
+           (str " (" (str/join ", " meta-parts) ")")))))
+
 (defn report-data
   "Produce the canonical, deterministically ordered report data map shared by
    EDN and JSON reporters (schema version 1)."
   ([policy-result] (report-data policy-result {}))
-  ([{:keys [verdict exit-code strict? counts findings errors evaluated-units skipped-units]} _opts]
-   {:schema-version report-schema-version
-    :verdict verdict
-    :exit-code exit-code
-    :strict? (boolean strict?)
-    :counts {:fail (or (:fail counts) 0)
-             :warn (or (:warn counts) 0)
-             :errors (or (:errors counts) 0)
-             :evaluated (or (:evaluated counts) 0)
-             :cached (or (:cached counts) 0)
-             :skipped (or (:skipped counts) 0)}
-    :findings (sort-findings findings)
-    :errors (sort-errors errors)
-    :evaluated-units (sort-units evaluated-units)
-    :skipped-units (sort-units skipped-units)}))
+  ([{:keys [verdict exit-code strict? counts findings errors evaluated-units skipped-units git-scope]} opts]
+   (let [effective-git-scope (or git-scope (:git-scope opts))]
+     (cond-> {:schema-version report-schema-version
+              :verdict verdict
+              :exit-code exit-code
+              :strict? (boolean strict?)
+              :counts {:fail (or (:fail counts) 0)
+                       :warn (or (:warn counts) 0)
+                       :errors (or (:errors counts) 0)
+                       :evaluated (or (:evaluated counts) 0)
+                       :cached (or (:cached counts) 0)
+                       :skipped (or (:skipped counts) 0)}
+              :findings (sort-findings findings)
+              :errors (sort-errors errors)
+              :evaluated-units (sort-units evaluated-units)
+              :skipped-units (sort-units skipped-units)}
+       effective-git-scope (assoc :git-scope effective-git-scope)))))
 
 (defn- format-finding
   [{:keys [severity target rule-id question-id message answer answers predicate]}]
@@ -128,9 +164,10 @@
 (defn format-terminal
   "Render a policy-result map into a human-readable plain-text terminal report."
   ([policy-result] (format-terminal policy-result {}))
-  ([{:keys [verdict strict? counts findings errors]} _opts]
+  ([{:keys [verdict strict? counts findings errors git-scope]} opts]
    (let [{:keys [fail warn evaluated cached skipped] err-cnt :errors} counts
          cached (or cached 0)
+         effective-git-scope (or git-scope (:git-scope opts))
          header (str "Solon Verdict: " (str/upper-case (name verdict))
                      " (fail: " fail
                      ", warn: " warn
@@ -144,6 +181,8 @@
          sorted-errors (sort-errors errors)
          sections
          (cond-> [header]
+           effective-git-scope
+           (conj (format-git-scope-terminal effective-git-scope))
            (seq sorted-findings)
            (-> (conj "" "Findings:")
                (into (map format-finding) sorted-findings))
@@ -191,9 +230,10 @@
 (defn format-markdown
   "Render a policy-result map into a GitHub-Flavored Markdown report."
   ([policy-result] (format-markdown policy-result {}))
-  ([{:keys [verdict strict? counts findings errors]} _opts]
+  ([{:keys [verdict strict? counts findings errors git-scope]} opts]
    (let [{:keys [fail warn evaluated cached skipped] err-cnt :errors} counts
          cached (or cached 0)
+         effective-git-scope (or git-scope (:git-scope opts))
          sorted-findings (sort-findings findings)
          sorted-errors (sort-errors errors)
          heading (str "## Solon Verdict: **" (str/upper-case (name verdict)) "**"
@@ -207,6 +247,8 @@
                       " | **Skipped:** " skipped)
          sections
          (cond-> [heading "" summary]
+           effective-git-scope
+           (conj (format-git-scope-markdown effective-git-scope))
            (seq sorted-findings)
            (-> (conj "" "### Findings" ""
                      "| Severity | File | Rule / Question | Message | Evidence |"

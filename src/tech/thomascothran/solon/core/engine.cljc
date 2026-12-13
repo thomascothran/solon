@@ -31,9 +31,10 @@
                     (overrides :ai-config when supplied)
    - :io-dispatch!  optional custom :dispatch! fn for pavlov.io/make-subscriber!
    - :cache-bthread optional cache bthread (default in-memory cache bthreads)
+   - :git-scope     optional resolved git scope metadata map
    - :format-fn     report formatter (default report/format-terminal)
    - :kill-after    timeout ms (default 120000)"
-  [{:keys [config root dry-run? strict? extract-fn budget-fn
+  [{:keys [config root dry-run? strict? git-scope extract-fn budget-fn
            ai-config ai-handler io-dispatch! cache-bthread format-fn kill-after]
     :or {dry-run? false
          strict? false
@@ -56,11 +57,12 @@
                             [:reporter (reporter/make-reporter-bthread
                                         (or format-fn report/format-terminal))]]))
         terminal @(bp/execute! bthreads
-                               (cond-> {:request-event {:type :solon/run-started
-                                                        :config config
-                                                        :root root
-                                                        :dry-run? dry-run?
-                                                        :strict? strict?}
+                               (cond-> {:request-event (cond-> {:type :solon/run-started
+                                                                :config config
+                                                                :root root
+                                                                :dry-run? dry-run?
+                                                                :strict? strict?}
+                                                         git-scope (assoc :git-scope git-scope))
                                         :terminate-on-deadlock false
                                         :kill-after kill-after}
                                  subscribers (assoc :subscribers subscribers)))]

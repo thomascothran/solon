@@ -34,16 +34,17 @@
                    (pos? warn-count) :warn
                    :else :pass)
          exit-code (verdict->exit-code verdict opts)]
-     {:verdict verdict
-      :exit-code exit-code
-      :strict? (boolean (:strict? opts))
-      :counts {:fail fail-count
-               :warn warn-count
-               :errors error-count
-               :evaluated (count evaluated-units)
-               :cached cached-count
-               :skipped (count skipped-units)}
-      :findings findings
-      :errors errors
-      :evaluated-units evaluated-units
-      :skipped-units skipped-units})))
+     (cond-> {:verdict verdict
+              :exit-code exit-code
+              :strict? (boolean (:strict? opts))
+              :counts {:fail fail-count
+                       :warn warn-count
+                       :errors error-count
+                       :evaluated (count evaluated-units)
+                       :cached cached-count
+                       :skipped (count skipped-units)}
+              :findings findings
+              :errors errors
+              :evaluated-units evaluated-units
+              :skipped-units skipped-units}
+       (:git-scope opts) (assoc :git-scope (:git-scope opts))))))

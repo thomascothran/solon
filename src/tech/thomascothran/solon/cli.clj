@@ -5,14 +5,15 @@
      1 - :fail (or :warn under --strict)
      2 - config, argument, or runtime error"
   (:require [clojure.string :as str]
-            [tech.thomascothran.solon.api :as api]))
+            [tech.thomascothran.solon.api :as api]
+            [tech.thomascothran.solon.host.git :as host-git]))
 
 (def usage-text
   (str/join
    "\n"
    ["Solon — Bring order to codebases with declarative decision-model rules."
     ""
-    "Usage: bb solon [options]"
+    "Usage: bb solon [options]  (or: clj -M:solon [options])"
     ""
     "Options:"
     "  --root <dir>              Project root directory (default: .)"
@@ -23,14 +24,27 @@
     "  --format <fmt>            Output format: terminal | markdown | edn | json (default: terminal)"
     "  --cache-dir <dir>         Disk evaluation cache directory (default: <root>/.solon-cache)"
     "  --no-cache                Disable disk evaluation cache"
+    "  --commit <ref>            Evaluate files touched by a single Git commit"
+    "  --diff <spec>             Evaluate files in <A..B>, <A...B>, or working diff vs <ref>"
+    "  --base <ref>              Evaluate PR diff (<ref>...HEAD); combine with --working for WIP"
+    "  --working                 Evaluate uncommitted working-tree changes (+ untracked files)"
+    "  --staged                  Evaluate staged changes in the Git index"
     "  --strict                  Treat :warn verdicts as exit code 1"
     "  --dry-run                 Match files/rules without calling decision models"
     "  -h, --help                Show this help message"
     ""
+    "Examples:"
+    "  bb solon --root examples/basic --dry-run"
+    "  bb solon --base main"
+    "  bb solon --base main --working"
+    "  bb solon --commit HEAD --format markdown"
+    "  bb solon --diff main..HEAD --format json"
+    "  bb solon --staged --strict"
+    ""
     "Exit codes:"
     "  0  :pass (or :warn without --strict)"
     "  1  :fail (or :warn with --strict)"
-    "  2  Config, CLI usage, or runtime error"]))
+    "  2  Config, CLI usage, Git, or runtime error"]))
 
 (defn parse-args
   "Parse CLI args into an options map. Throws {:type :solon/cli-error} on invalid args."
@@ -42,7 +56,15 @@
                :dry-run? false
                :help? false}]
     (if-not xs
-      opts
+      (do
+        (when-not (:help? opts)
+          (try
+            (host-git/parse-scope-opts opts)
+            (catch clojure.lang.ExceptionInfo e
+              (throw (ex-info (ex-message e)
+                              (assoc (ex-data e) :type :solon/cli-error)
+                              e)))))
+        opts)
       (let [[flag & more] xs]
         (case flag
           ("-h" "--help")
@@ -56,6 +78,25 @@
 
           "--no-cache"
           (recur more (assoc opts :cache? false))
+
+          "--working"
+          (recur more (assoc opts :working? true))
+
+          "--staged"
+          (recur more (assoc opts :staged? true))
+
+          ("--commit" "--diff" "--base")
+          (let [v (first more)]
+            (if (and (string? v)
+                     (not (str/blank? v))
+                     (not (str/starts-with? (str/trim v) "-")))
+              (let [k (case flag
+                        "--commit" :commit
+                        "--diff" :diff
+                        "--base" :base)]
+                (recur (next more) (assoc opts k v)))
+              (throw (ex-info (str "Missing or invalid value for option " flag)
+                              {:type :solon/cli-error}))))
 
           ("--root" "--config" "--provider" "--model" "--mock-responses" "--format" "--cache-dir")
           (if-let [v (first more)]

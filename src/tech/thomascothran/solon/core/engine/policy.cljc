@@ -9,7 +9,8 @@
   (b/scenario
    [{:wait-on #{:solon/route-policy}}
     (fn [{:keys [event state]}]
-      (let [policy-result (policy/route event {:strict? (:strict? event)})]
+      (let [policy-result (policy/route event (cond-> {:strict? (:strict? event)}
+                                                (:git-scope event) (assoc :git-scope (:git-scope event))))]
         {:bid {:wait-on #{:solon/route-policy}
                :bthreads {[::policy-resp state]
                           (b/scenario [{:request #{{:type :solon/policy-routed

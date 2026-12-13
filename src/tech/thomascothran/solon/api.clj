@@ -15,6 +15,7 @@
             [tech.thomascothran.solon.core.report :as report]
             [tech.thomascothran.solon.host.credentials :as creds]
             [tech.thomascothran.solon.host.fs :as host-fs]
+            [tech.thomascothran.solon.host.git :as host-git]
             [tech.thomascothran.solon.provider.mock :as mock]))
 
 (def default-openrouter-model "typesafe/jev-1.14")
@@ -165,6 +166,11 @@
    - :format         :terminal (default) | :markdown | :edn | :json
    - :strict?        treat :warn as exit code 1 (default false)
    - :dry-run?       match rules/files without touching cache or models (default false)
+   - :commit         evaluate non-deleted files touched by a single Git commit ref
+   - :diff           evaluate files in a Git range (<A..B> / <A...B>) or working diff vs <ref>
+   - :base           evaluate PR diff (<ref>...HEAD); combine with :working? true for branch + WIP
+   - :working?       evaluate uncommitted working-tree changes (+ untracked non-ignored files)
+   - :staged?        evaluate staged changes in the Git index
    - :cache?         enable/disable disk cache (default true for live runs; false for mock/stub unless :cache-dir set)
    - :cache-dir      disk cache directory (default <root>/.solon-cache)
    - :cache-bthread  custom Pavlov cache bthread (overrides disk cache)
@@ -184,7 +190,11 @@
           kill-after 120000}
      :as opts}]
    (let [fmt (keyword format)
-         format-fn (report/formatter-for fmt)]
+         format-fn (report/formatter-for fmt)
+         git-scope-spec (host-git/parse-scope-opts opts)]
+     (when (and git-scope-spec extract-fn)
+       (throw (ex-info "Cannot combine Git scope options with a custom :extract-fn"
+                       {:type :solon/invalid-config})))
      (when (and (nil? extract-fn) (not (fs/directory? root)))
        (throw (ex-info (str "Target root directory does not exist: " root)
                        {:type :solon/invalid-config
@@ -193,6 +203,15 @@
                       (map? config) (config/resolve-config config)
                       (string? config) (load-config config)
                       :else (load-config {:root root}))
+           git-extracted (when git-scope-spec
+                           (host-git/extract-git-file-facts {:root root
+                                                             :ignore (:ignore resolved)
+                                                             :scope git-scope-spec}))
+           eff-git-scope (:git-scope git-extracted)
+           eff-extract-fn (cond
+                            extract-fn extract-fn
+                            git-extracted (constantly (:files git-extracted))
+                            :else host-fs/extract-file-facts)
            setup (when-not (or ai-config ai-handler)
                    (build-ai-setup resolved opts))
            eff-ai-config (or ai-config (:ai-config setup))
@@ -207,16 +226,18 @@
                                         :root root
                                         :dry-run? dry-run?
                                         :strict? strict?
-                                        :extract-fn (or extract-fn host-fs/extract-file-facts)
+                                        :extract-fn eff-extract-fn
                                         :budget-fn eff-budget-fn
                                         :format-fn format-fn
                                         :kill-after kill-after}
+                                 eff-git-scope (assoc :git-scope eff-git-scope)
                                  eff-ai-config (assoc :ai-config eff-ai-config)
                                  ai-handler (assoc :ai-handler ai-handler)
                                  eff-cache-bthread (assoc :cache-bthread eff-cache-bthread)))]
-       {:verdict (get-in result [:policy-result :verdict])
-        :exit-code (get-in result [:policy-result :exit-code])
-        :format fmt
-        :report (:report result)
-        :policy-result (:policy-result result)
-        :config resolved}))))
+       (cond-> {:verdict (get-in result [:policy-result :verdict])
+                :exit-code (get-in result [:policy-result :exit-code])
+                :format fmt
+                :report (:report result)
+                :policy-result (:policy-result result)
+                :config resolved}
+         eff-git-scope (assoc :git-scope eff-git-scope))))))
