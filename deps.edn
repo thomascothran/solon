@@ -1,8 +1,19 @@
 {:paths ["src"]
- :deps {org.clojure/clojure {:mvn/version "1.12.4"}
-        babashka/fs {:mvn/version "0.5.33"}
+ :deps {babashka/fs {:mvn/version "0.5.33"}
         tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}
+ ;; Google's Maven Central mirror first, Maven Central itself as a fallback.
+ ;; Maven Central rate-limits (HTTP 429) shared egress IPs such as cloud CI
+ ;; and sandboxes. "central" is the repo tools.deps tries first.
+ :mvn/repos {"central" {:url "https://maven-central.storage-download.googleapis.com/maven2/"}
+             "maven-central" {:url "https://repo1.maven.org/maven2/"}}
  :aliases
  {:solon {:main-opts ["-m" "tech.thomascothran.solon.cli"]}
+  :dev {:extra-paths ["dev"]
+        :extra-deps {nrepl/nrepl {:mvn/version "1.2.0"}}}
   :test {:extra-paths ["test"]
-         :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}}}}}
+         :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}
+                      lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+         :exec-fn kaocha.runner/exec-fn}
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.9.6"}
+                 slipset/deps-deploy {:mvn/version "0.2.0"}}
+          :ns-default build}}}

@@ -1,11 +1,26 @@
 # Clojure / Babashka / LSP / clj-kondo caches
-.cpcache/
+.calva/output-window/
+.classpath
 .clj-kondo/.cache/
 .clj-kondo/imports/
 .clj-kondo/inline-configs/
+.cpcache/
 .lsp/.cache/
+.lsp/sqlite.db
+.nrepl-history
 .nrepl-port
+.socket-repl-port
+*.class
+*.jar
+/classes
+/target
 target/
+.secrets
+
+# Devenv / direnv
+.devenv*
+devenv.local.nix
+.direnv
 
 # Solon local cache
 .solon-cache/
