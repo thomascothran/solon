@@ -1,0 +1,300 @@
+(ns tech.thomascothran.solon.core.engine-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.pavlov.model.check :as check]
+            [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.decisions :as decisions]
+            [tech.thomascothran.solon.core.engine :as engine]
+            [tech.thomascothran.solon.core.engine.cache :as engine-cache]
+            [tech.thomascothran.solon.core.engine.orchestrator :as orchestrator]
+            [tech.thomascothran.solon.core.engine.policy :as engine-policy]
+            [tech.thomascothran.solon.core.engine.reporter :as engine-reporter]
+            [tech.thomascothran.solon.provider.mock :as mock]))
+
+(def sample-config
+  (config/resolve-config
+    {:rules [{:id :pure-rules
+              :files ["src/**/rules/**.clj" "!src/**/rules/**/*_test.clj"]
+              :questions {:impl {:type :noul
+                                 :ask "Uses implementation jargon?"
+                                 :warn [:>= 0.50]
+                                 :fail [:>= 0.80]
+                                 :message "Avoid implementation terms."}}}]}))
+
+;; ---------------------------------------------------------------------------
+;; Pavlov Model-Checking Suite (proves safety & liveness over all interleavings)
+;; ---------------------------------------------------------------------------
+
+(defn- make-mc-starter
+  [cfg]
+  (b/scenario
+   [{:request #{{:type :solon/run-started :config cfg :root "." :dry-run? true :strict? false}
+                {:type :solon/run-started :config cfg :root "." :dry-run? false :strict? false}}}]))
+
+(defn- make-mc-extractor
+  [files]
+  (b/scenario
+   [(fn [{:keys [event]}]
+      (if (= :solon/extract-facts (:type event))
+        {:bid {:wait-on #{:solon/extract-facts}
+               :bthreads {:mc-facts
+                          (b/scenario [{:request #{{:type :solon/facts-extracted :files files}}}])}}
+         :next-step :current}
+        {:bid {:wait-on #{:solon/extract-facts}}
+         :next-step :current}))]))
+
+(defn- make-mc-cache
+  [clean-answers]
+  (b/scenario
+   [(fn [{:keys [event state]}]
+      (case (:type event)
+        :solon/cache-lookup
+        (let [uid (:unit-id event)]
+          {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}
+                 :bthreads {(keyword "mc-cache" (str state))
+                            (b/scenario [{:request #{{:type [:solon/cache-hit uid] :unit-id uid :answers clean-answers}
+                                                     {:type [:solon/cache-miss uid] :unit-id uid}}}])}}
+           :state (inc state)
+           :next-step :current})
+
+        {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}}
+         :next-step :current}))]
+   {:initial-state 0}))
+
+(defn- make-mc-provider
+  [failing-wire-data]
+  (b/scenario
+   [(fn [{:keys [event state]}]
+      (case (:type event)
+        :solon/check-budget
+        (let [uid (:unit-id event)]
+          {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
+                 :bthreads {(keyword "mc-budget" (str state))
+                            (b/scenario [{:request #{{:type [:solon/budget-ok uid] :unit-id uid}
+                                                     {:type [:solon/budget-exceeded uid]
+                                                      :unit-id uid
+                                                      :error {:type :solon/context-budget-exceeded
+                                                              :message "Over budget"}}}}])}}
+           :state (inc state)
+           :next-step :current})
+
+        :solon/evaluate-model
+        {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
+               :bthreads {(keyword "mc-eval" (str state))
+                          (b/scenario [{:request #{{:type (:success-event-type event)
+                                                    :call-id (:call-id event)
+                                                    :data failing-wire-data}
+                                                   {:type (:failure-event-type event)
+                                                    :call-id (:call-id event)
+                                                    :anomaly {:cognitect.anomalies/category :cognitect.anomalies/unavailable
+                                                              :cognitect.anomalies/message "HTTP 503"
+                                                              :kind :provider-http-error
+                                                              :status 503}}}}])}}
+         :state (inc state)
+         :next-step :current}
+
+        {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}}
+         :next-step :current}))]
+   {:initial-state 0}))
+
+(defn- make-safety-no-model-on-dry-run []
+  (b/scenario
+   [{:wait-on #{:solon/run-started}}
+    (fn [{:keys [event]}]
+      (if (:dry-run? event)
+        {:bid {:wait-on #{:solon/evaluate-model :solon/cache-lookup}}}
+        {:bid nil}))
+    (fn [{:keys [event]}]
+      {:bid {:request #{{:type :invariant/dry-run-called-model-or-cache
+                         :invariant-violated true
+                         :offending-event event}}}})]))
+
+(defn- make-safety-no-model-on-cache-hit-or-budget-exceeded
+  [unit-ids]
+  (let [hit-or-exceeded (into #{}
+                              (mapcat (fn [uid]
+                                        [[:solon/cache-hit uid]
+                                         [:solon/budget-exceeded uid]]))
+                              unit-ids)
+        wait-set (conj hit-or-exceeded :solon/evaluate-model)]
+    (b/scenario
+     [(fn [{:keys [event state]}]
+        (let [t (:type event)
+              uid (:unit-id event)]
+          (cond
+            (contains? hit-or-exceeded t)
+            {:bid {:wait-on wait-set}
+             :state (conj state uid)
+             :next-step :current}
+
+            (and (= :solon/evaluate-model t) (contains? state uid))
+            {:bid {:request #{{:type :invariant/model-called-after-cache-hit-or-budget-exceeded
+                               :invariant-violated true
+                               :unit-id uid}}}}
+
+            :else
+            {:bid {:wait-on wait-set}
+             :next-step :current})))]
+     {:initial-state #{}})))
+
+(defn- make-safety-fail-closed-on-error
+  [unit-ids]
+  (let [error-types (into #{}
+                          (mapcat (fn [uid]
+                                    [[:solon/budget-exceeded uid]
+                                     [:solon/model-failed uid]]))
+                          unit-ids)
+        wait-set (conj error-types :solon/run-completed)]
+    (b/scenario
+     [(fn [{:keys [event state]}]
+        (let [t (:type event)]
+          (cond
+            (contains? error-types t)
+            {:bid {:wait-on wait-set}
+             :state true
+             :next-step :current}
+
+            (= :solon/run-completed t)
+            (if (and state (not= :fail (get-in event [:policy-result :verdict])))
+              {:bid {:request #{{:type :invariant/failed-open-despite-error
+                                 :invariant-violated true
+                                 :verdict (get-in event [:policy-result :verdict])}}}}
+              {:bid nil})
+
+            :else
+            {:bid {:wait-on wait-set}
+             :next-step :current})))]
+     {:initial-state false})))
+
+(deftest pavlov-model-check-core-pipeline-test
+  (testing "Single-unit full branching: dry-run, cache-hit, cache-miss + budget ok/exceeded + model ok/fail"
+    (let [files [{:path "src/app/rules/a.clj" :content "(ns app.rules.a)"}]
+          uid [:pure-rules "src/app/rules/a.clj"]
+          result (check/check
+                   {:bthreads [[:orchestrator (orchestrator/make-run-orchestrator)]
+                               [:policy (engine-policy/make-policy-bthread)]
+                               [:reporter (engine-reporter/make-reporter-bthread)]]
+                    :environment-bthreads [[:starter (make-mc-starter sample-config)]
+                                           [:extractor (make-mc-extractor files)]
+                                           [:cache (make-mc-cache {:impl {:type :noul :noul 0.05}})]
+                                           [:provider (make-mc-provider {:impl {:type :noul :noul 0.90}})]]
+                    :safety-bthreads [[:no-model-on-dry-run (make-safety-no-model-on-dry-run)]
+                                      [:no-model-on-hit-or-overflow (make-safety-no-model-on-cache-hit-or-budget-exceeded #{uid})]
+                                      [:fail-closed (make-safety-fail-closed-on-error #{uid})]]
+                    :possible #{:solon/unit-skipped
+                                [:solon/cache-hit uid]
+                                [:solon/budget-exceeded uid]
+                                [:solon/model-failed uid]
+                                [:solon/model-evaluated uid]
+                                :solon/run-completed}})]
+      (is (nil? result) (str "Model check reported violations: " (pr-str result)))))
+
+  (testing "Zero matched files terminates cleanly without deadlocks or hot terminal states"
+    (let [result (check/check
+                   {:bthreads [[:orchestrator (orchestrator/make-run-orchestrator)]
+                               [:policy (engine-policy/make-policy-bthread)]
+                               [:reporter (engine-reporter/make-reporter-bthread)]]
+                    :environment-bthreads [[:starter (make-mc-starter sample-config)]
+                                           [:extractor (make-mc-extractor [{:path "src/other.clj" :content ""}])]]
+                    :safety-bthreads [[:no-model-on-dry-run (make-safety-no-model-on-dry-run)]]
+                    :possible #{:solon/run-completed}})]
+      (is (nil? result) (str "Zero-match model check failed: " (pr-str result)))))
+
+  (testing "Multiple concurrent units (2 matched files) preserve all safety & liveness properties"
+    (let [files [{:path "src/app/rules/a.clj" :content "(ns app.rules.a)"}
+                 {:path "src/app/rules/b.clj" :content "(ns app.rules.b)"}]
+          uid-a [:pure-rules "src/app/rules/a.clj"]
+          uid-b [:pure-rules "src/app/rules/b.clj"]
+          uids #{uid-a uid-b}
+          live-starter (b/scenario
+                        [{:request #{{:type :solon/run-started
+                                      :config sample-config
+                                      :root "."
+                                      :dry-run? false
+                                      :strict? false}}}])
+          result (check/check
+                   {:bthreads [[:orchestrator (orchestrator/make-run-orchestrator)]
+                               [:policy (engine-policy/make-policy-bthread)]
+                               [:reporter (engine-reporter/make-reporter-bthread)]]
+                    :environment-bthreads [[:starter live-starter]
+                                           [:extractor (make-mc-extractor files)]
+                                           [:cache (make-mc-cache {:impl {:type :noul :noul 0.05}})]
+                                           [:provider (make-mc-provider {:impl {:type :noul :noul 0.90}})]]
+                    :safety-bthreads [[:no-model-on-hit-or-overflow (make-safety-no-model-on-cache-hit-or-budget-exceeded uids)]
+                                      [:fail-closed (make-safety-fail-closed-on-error uids)]]
+                    :possible #{[:solon/cache-hit uid-a]
+                                [:solon/budget-exceeded uid-b]
+                                [:solon/model-failed uid-a]
+                                [:solon/model-evaluated uid-b]
+                                :solon/run-completed}})]
+      (is (nil? result) (str "Multi-unit model check failed: " (pr-str result))))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime Engine Execution Tests (via pavlov-ai + pavlov.io)
+;; ---------------------------------------------------------------------------
+
+(deftest engine-run-end-to-end-with-mock-provider-test
+  (let [files [{:path "src/app/rules/clean.clj" :content "(ns app.rules.clean)"}
+               {:path "src/app/rules/dirty.clj" :content "(ns app.rules.dirty)"}
+               {:path "src/app/rules/dirty_test.clj" :content "(ns app.rules.dirty-test)"}]
+        extract-fn (fn [_] files)]
+
+    (testing "evaluates matched files, skips negated test file, routes fail verdict"
+      (let [calls (atom [])
+            res (engine/run! {:config sample-config
+                              :root "."
+                              :extract-fn extract-fn
+                              :ai-config (mock/make-mock-ai-config
+                                           {:calls-atom calls
+                                            :responses {[:pure-rules "src/app/rules/clean.clj"] {:impl {:type :noul :noul 0.05}}
+                                                        [:pure-rules "src/app/rules/dirty.clj"] {:impl {:type :noul :noul 0.92}}}})})]
+        (is (= :fail (get-in res [:policy-result :verdict])))
+        (is (= 1 (get-in res [:policy-result :exit-code])))
+        (is (= 2 (count @calls)))
+        (is (= ["src/app/rules/dirty.clj"]
+               (mapv #(get-in % [:target :path]) (get-in res [:policy-result :findings]))))))
+
+    (testing "dry-run makes zero provider calls and passes"
+      (let [calls (atom [])
+            res (engine/run! {:config sample-config
+                              :root "."
+                              :dry-run? true
+                              :extract-fn extract-fn
+                              :ai-config (mock/make-mock-ai-config {:calls-atom calls})})]
+        (is (= :pass (get-in res [:policy-result :verdict])))
+        (is (= 0 (count @calls)))
+        (is (= 2 (get-in res [:policy-result :counts :skipped])))))
+
+    (testing "budget overflow fails closed without calling pavlov-ai provider"
+      (let [calls (atom [])
+            res (engine/run! {:config sample-config
+                              :root "."
+                              :extract-fn extract-fn
+                              :budget-fn #(decisions/check-budget % {:max-chars 5})
+                              :ai-config (mock/make-mock-ai-config {:calls-atom calls})})]
+        (is (= :fail (get-in res [:policy-result :verdict])))
+        (is (= 0 (count @calls)))
+        (is (= 2 (get-in res [:policy-result :counts :errors])))))
+
+    (testing "provider anomaly fails closed"
+      (let [res (engine/run! {:config sample-config
+                              :root "."
+                              :extract-fn extract-fn
+                              :ai-config (mock/make-mock-ai-config {:fail-on #{"src/app/rules/dirty.clj"}})})]
+        (is (= :fail (get-in res [:policy-result :verdict])))
+        (is (= 1 (get-in res [:policy-result :counts :errors])))))
+
+    (testing "in-memory cache seam skips model call on repeated run"
+      (let [calls (atom [])
+            cache-atom (atom {})
+            ai-cfg (mock/make-mock-ai-config {:calls-atom calls})
+            run-once (fn []
+                       (engine/run! {:config sample-config
+                                     :root "."
+                                     :extract-fn extract-fn
+                                     :cache-bthread (engine-cache/make-noop-cache-bthread cache-atom)
+                                     :ai-config ai-cfg}))]
+        (run-once)
+        (is (= 2 (count @calls)))
+        (run-once)
+        (is (= 2 (count @calls)) "Second run should hit cache and make zero new model calls")))))

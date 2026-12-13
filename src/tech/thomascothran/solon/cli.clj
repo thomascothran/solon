@@ -1,0 +1,109 @@
+(ns tech.thomascothran.solon.cli
+  "Minimal CLI entrypoint for Solon delegating execution to solon.api.
+   Exit codes:
+     0 - :pass or :warn (unless --strict)
+     1 - :fail (or :warn under --strict)
+     2 - config, argument, or runtime error"
+  (:require [clojure.string :as str]
+            [tech.thomascothran.solon.api :as api]))
+
+(def usage-text
+  (str/join
+   "\n"
+   ["Solon — Bring order to codebases with declarative decision-model rules."
+    ""
+    "Usage: bb solon [options]"
+    ""
+    "Options:"
+    "  --root <dir>              Project root directory (default: .)"
+    "  --config <file>           Path to solon.edn (default: <root>/solon.edn)"
+    "  --provider <name>         Provider override: openrouter | typesafe | mock"
+    "  --model <model-id>        Model override (e.g. typesafe/jev-1.14)"
+    "  --mock-responses <file>   EDN map of mock answers (implies --provider mock)"
+    "  --format <fmt>            Output format: terminal | markdown | edn | json (default: terminal)"
+    "  --cache-dir <dir>         Disk evaluation cache directory (default: <root>/.solon-cache)"
+    "  --no-cache                Disable disk evaluation cache"
+    "  --strict                  Treat :warn verdicts as exit code 1"
+    "  --dry-run                 Match files/rules without calling decision models"
+    "  -h, --help                Show this help message"
+    ""
+    "Exit codes:"
+    "  0  :pass (or :warn without --strict)"
+    "  1  :fail (or :warn with --strict)"
+    "  2  Config, CLI usage, or runtime error"]))
+
+(defn parse-args
+  "Parse CLI args into an options map. Throws {:type :solon/cli-error} on invalid args."
+  [args]
+  (loop [xs (seq args)
+         opts {:root "."
+               :format :terminal
+               :strict? false
+               :dry-run? false
+               :help? false}]
+    (if-not xs
+      opts
+      (let [[flag & more] xs]
+        (case flag
+          ("-h" "--help")
+          (recur more (assoc opts :help? true))
+
+          "--strict"
+          (recur more (assoc opts :strict? true))
+
+          "--dry-run"
+          (recur more (assoc opts :dry-run? true))
+
+          "--no-cache"
+          (recur more (assoc opts :cache? false))
+
+          ("--root" "--config" "--provider" "--model" "--mock-responses" "--format" "--cache-dir")
+          (if-let [v (first more)]
+            (let [k (case flag
+                      "--root" :root
+                      "--config" :config
+                      "--provider" :provider
+                      "--model" :model
+                      "--mock-responses" :mock-responses
+                      "--format" :format
+                      "--cache-dir" :cache-dir)
+                  val (if (contains? #{:provider :format} k) (keyword v) v)]
+              (recur (next more)
+                     (cond-> (assoc opts k val)
+                       (= k :mock-responses) (assoc :provider :mock))))
+            (throw (ex-info (str "Missing value for option " flag)
+                            {:type :solon/cli-error})))
+
+          (throw (ex-info (str "Unknown CLI option: " flag)
+                          {:type :solon/cli-error})))))))
+
+(defn execute
+  "Run Solon programmatically from parsed CLI options. Returns {:exit-code :policy-result :report ...}."
+  [opts]
+  (api/check! opts))
+
+(defn run-cli
+  "CLI entrypoint returning numeric exit code (0, 1, or 2).
+   Accepts optional {:out-fn :err-fn :http-post-fn} for testability."
+  ([args] (run-cli args {}))
+  ([args {:keys [out-fn err-fn http-post-fn]
+          :or {out-fn println
+               err-fn #(binding [*out* *err*] (println %))}}]
+   (try
+     (let [opts (parse-args args)]
+       (if (:help? opts)
+         (do
+           (out-fn usage-text)
+           0)
+         (let [{:keys [exit-code report]}
+               (execute (cond-> opts
+                          http-post-fn (assoc :http-post-fn http-post-fn)))]
+           (out-fn report)
+           exit-code)))
+     (catch Exception e
+       (err-fn (str "Solon error: " (ex-message e)))
+       2))))
+
+(defn -main
+  [& args]
+  (System/exit (run-cli args)))

@@ -1,0 +1,222 @@
+(ns tech.thomascothran.solon.api
+  "Embeddable Babashka/Clojure library entrypoint for Solon.
+
+   Primary functions:
+   - load-config    Load and resolve a solon.edn config file
+   - resolve-config Validate and resolve an in-memory config map
+   - format-report  Render a policy-result as :terminal, :markdown, :edn, or :json
+   - check!         Run Solon against a project root and return structured results"
+  (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [tech.thomascothran.solon.cache.fs :as cache-fs]
+            [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.decisions :as decisions]
+            [tech.thomascothran.solon.core.engine :as engine]
+            [tech.thomascothran.solon.core.report :as report]
+            [tech.thomascothran.solon.host.credentials :as creds]
+            [tech.thomascothran.solon.host.fs :as host-fs]
+            [tech.thomascothran.solon.provider.mock :as mock]))
+
+(def default-openrouter-model "typesafe/jev-1.14")
+(def default-typesafe-model "jev-1.14")
+(def default-timeout-ms 30000)
+
+(defn resolve-config
+  "Validate and resolve an in-memory Solon config map."
+  [raw-config]
+  (config/resolve-config raw-config))
+
+(defn load-config
+  "Load, validate, and resolve solon.edn from PATH or {:root :config}."
+  [path-or-opts]
+  (let [config-path (if (string? path-or-opts)
+                      path-or-opts
+                      (let [root-dir (or (:root path-or-opts) ".")]
+                        (or (:config path-or-opts)
+                            (str (fs/path root-dir "solon.edn")))))]
+    (when-not (fs/regular-file? config-path)
+      (throw (ex-info (str "Config file not found: " config-path)
+                      {:type :solon/invalid-config
+                       :config-path config-path})))
+    (config/parse-edn-string (slurp config-path))))
+
+(defn format-report
+  "Format POLICY-RESULT using FMT (:terminal, :markdown, :edn, :json)."
+  ([fmt policy-result] (report/format-report fmt policy-result))
+  ([fmt policy-result opts] (report/format-report fmt policy-result opts)))
+
+(defn- normalize-provider-type
+  [prov-type]
+  (case prov-type
+    (:openrouter :openrouter-decisions) :openrouter-decisions
+    (:typesafe :typesafe-decisions)     :typesafe-decisions
+    (:mock :solon/mock)                 :solon/mock
+    (throw (ex-info (str "Unsupported provider type: " prov-type)
+                    {:type :solon/invalid-config}))))
+
+(defn build-ai-setup
+  "Build {:provider :model :ai-config :budget-fn} from a resolved config and options."
+  [resolved-config {:keys [provider model api-key mock-responses dry-run? http-post-fn]}]
+  (let [cfg-prov (:provider resolved-config)
+        inferred-prov (or provider
+                          (when (some? mock-responses) :mock)
+                          (:type cfg-prov)
+                          :openrouter)
+        prov-key (normalize-provider-type inferred-prov)
+        max-bytes (or (:max-bytes cfg-prov) decisions/default-max-bytes)
+        max-chars (:max-chars cfg-prov)]
+    (case prov-key
+      (:openrouter-decisions :typesafe-decisions)
+      (let [default-model (if (= prov-key :typesafe-decisions)
+                            default-typesafe-model
+                            default-openrouter-model)
+            effective-model (or model (:model cfg-prov) default-model)
+            resolved-key (if http-post-fn
+                           (or api-key (:api-key cfg-prov) "test-key")
+                           (creds/resolve-api-key prov-key (cond-> cfg-prov
+                                                             api-key (assoc :api-key api-key))))
+            url (or (:url cfg-prov) (:endpoint cfg-prov))
+            timeout-ms (or (:timeout-ms cfg-prov) default-timeout-ms)]
+        (when (and (not dry-run?) (nil? resolved-key))
+          (throw (ex-info (if (= prov-key :typesafe-decisions)
+                            "TypeSafe API key missing: set TYPESAFE_API_KEY or configure ~/.pi/agent/auth.json"
+                            "OpenRouter API key missing: set OPENROUTER_API_KEY or configure ~/.pi/agent/auth.json")
+                          {:type :solon/missing-credentials})))
+        {:provider prov-key
+         :model effective-model
+         :ai-config {:provider prov-key
+                     :provider-options (cond-> {:model effective-model
+                                                :timeout-ms timeout-ms}
+                                         resolved-key (assoc :api-key resolved-key)
+                                         url (assoc :url url)
+                                         (:headers cfg-prov) (assoc :headers (:headers cfg-prov))
+                                         (:extra-body cfg-prov) (assoc :extra-body (:extra-body cfg-prov))
+                                         http-post-fn (assoc :post! http-post-fn))}
+         :budget-fn #(decisions/check-budget % {:model effective-model
+                                                :max-bytes max-bytes
+                                                :max-chars max-chars})})
+
+      :solon/mock
+      (let [effective-model (or model (:model cfg-prov) "mock/decision-model")
+            responses (cond
+                        (map? mock-responses) mock-responses
+                        (fn? mock-responses) mock-responses
+                        (string? mock-responses)
+                        (do
+                          (when-not (fs/regular-file? mock-responses)
+                            (throw (ex-info (str "Mock responses file not found: " mock-responses)
+                                            {:type :solon/invalid-config})))
+                          (edn/read-string (slurp mock-responses)))
+                        :else nil)]
+        {:provider :solon/mock
+         :model effective-model
+         :ai-config (mock/make-mock-ai-config {:model effective-model
+                                               :responses responses})
+         :budget-fn #(decisions/check-budget % {:model effective-model
+                                                :max-bytes max-bytes
+                                                :max-chars max-chars})}))))
+
+(defn- resolve-cache-bthread
+  [resolved-config {:keys [root cache? cache-dir cache-bthread http-post-fn]} prov-key effective-model]
+  (cond
+    cache-bthread
+    cache-bthread
+
+    :else
+    (let [cfg-cache (:cache resolved-config)
+          explicit-enabled? (cond
+                              (some? cache?) (boolean cache?)
+                              (some? (:enabled? cfg-cache)) (boolean (:enabled? cfg-cache))
+                              :else nil)
+          has-explicit-dir? (boolean (or cache-dir (:dir cfg-cache)))
+          default-enabled? (cond
+                             has-explicit-dir? true
+                             (= prov-key :solon/mock) false
+                             (some? http-post-fn) false
+                             :else true)
+          enabled? (if (some? explicit-enabled?) explicit-enabled? default-enabled?)]
+      (when enabled?
+        (let [dir (or cache-dir
+                      (when-let [cfg-dir (:dir cfg-cache)]
+                        (if (fs/absolute? cfg-dir)
+                          cfg-dir
+                          (str (fs/path root cfg-dir))))
+                      (str (fs/path root ".solon-cache")))]
+          (cache-fs/make-fs-cache-bthread {:cache-dir dir
+                                           :provider prov-key
+                                           :model effective-model}))))))
+
+(defn check!
+  "Execute Solon against a target codebase and return:
+   {:verdict :pass|:warn|:fail
+    :exit-code 0|1
+    :format :terminal|:markdown|:edn|:json
+    :report <formatted-string>
+    :policy-result {...}
+    :config <resolved-config>}.
+
+   Options:
+   - :root           project root directory (default \".\")
+   - :config         config map, path to solon.edn, or nil (defaults to <root>/solon.edn)
+   - :provider       :openrouter | :openrouter-decisions | :typesafe | :typesafe-decisions | :mock
+   - :model          model ID override string
+   - :api-key        explicit API key override
+   - :mock-responses map, fn, or EDN file path (implies :mock when :provider omitted)
+   - :format         :terminal (default) | :markdown | :edn | :json
+   - :strict?        treat :warn as exit code 1 (default false)
+   - :dry-run?       match rules/files without touching cache or models (default false)
+   - :cache?         enable/disable disk cache (default true for live runs; false for mock/stub unless :cache-dir set)
+   - :cache-dir      disk cache directory (default <root>/.solon-cache)
+   - :cache-bthread  custom Pavlov cache bthread (overrides disk cache)
+   - :extract-fn     custom fact extractor (default host.fs/extract-file-facts)
+   - :ai-config      direct pavlov-ai config override
+   - :ai-handler     direct pavlov.io handler override for :solon/evaluate-model
+   - :budget-fn      custom pre-flight budget guard
+   - :http-post-fn   Hato-shaped HTTP stub passed as :post! to pavlov-ai
+   - :kill-after     timeout ms (default 120000)"
+  ([] (check! {}))
+  ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
+            budget-fn kill-after]
+     :or {root "."
+          format :terminal
+          dry-run? false
+          strict? false
+          kill-after 120000}
+     :as opts}]
+   (let [fmt (keyword format)
+         format-fn (report/formatter-for fmt)]
+     (when (and (nil? extract-fn) (not (fs/directory? root)))
+       (throw (ex-info (str "Target root directory does not exist: " root)
+                       {:type :solon/invalid-config
+                        :root root})))
+     (let [resolved (cond
+                      (map? config) (config/resolve-config config)
+                      (string? config) (load-config config)
+                      :else (load-config {:root root}))
+           setup (when-not (or ai-config ai-handler)
+                   (build-ai-setup resolved opts))
+           eff-ai-config (or ai-config (:ai-config setup))
+           eff-provider (or (:provider setup) (:provider eff-ai-config) :custom)
+           eff-model (or (:model setup) (get-in eff-ai-config [:provider-options :model]))
+           eff-budget-fn (or budget-fn (:budget-fn setup) decisions/check-budget)
+           eff-cache-bthread (resolve-cache-bthread resolved
+                                                    (assoc opts :root root)
+                                                    eff-provider
+                                                    eff-model)
+           result (engine/run! (cond-> {:config resolved
+                                        :root root
+                                        :dry-run? dry-run?
+                                        :strict? strict?
+                                        :extract-fn (or extract-fn host-fs/extract-file-facts)
+                                        :budget-fn eff-budget-fn
+                                        :format-fn format-fn
+                                        :kill-after kill-after}
+                                 eff-ai-config (assoc :ai-config eff-ai-config)
+                                 ai-handler (assoc :ai-handler ai-handler)
+                                 eff-cache-bthread (assoc :cache-bthread eff-cache-bthread)))]
+       {:verdict (get-in result [:policy-result :verdict])
+        :exit-code (get-in result [:policy-result :exit-code])
+        :format fmt
+        :report (:report result)
+        :policy-result (:policy-result result)
+        :config resolved}))))

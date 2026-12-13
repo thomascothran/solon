@@ -1,0 +1,281 @@
+(ns tech.thomascothran.solon.core.report
+  "Pure multi-format reporters (terminal, Markdown, EDN, JSON) for Solon policy
+   results and findings."
+  (:require [clojure.string :as str]
+            #?(:clj [clojure.pprint :as pprint])
+            #?(:clj [tech.thomascothran.pavlov.ai.json :as json])))
+
+(def report-schema-version 1)
+
+(def valid-formats
+  #{:terminal :markdown :edn :json})
+
+(defn- fmt-num
+  [n]
+  (if (number? n)
+    (let [rounded (/ #?(:clj (Math/round (* (double n) 100.0))
+                        :cljs (js/Math.round (* (double n) 100.0)))
+                     100.0)]
+      (str rounded))
+    (str n)))
+
+(defn- format-answer
+  [answer]
+  (case (:type answer)
+    :noul
+    (str "noul=" (fmt-num (:noul answer)))
+
+    :score
+    (str "score=" (fmt-num (:score answer))
+         (when (number? (:confidence answer))
+           (str " (confidence=" (fmt-num (:confidence answer)) ")")))
+
+    :choice
+    (let [ch (:choice answer)
+          p (get-in answer [:probabilities ch])]
+      (str "choice=" ch
+           " (p=" (fmt-num p)
+           (when (number? (:confidence answer))
+             (str ", confidence=" (fmt-num (:confidence answer))))
+           ")"))
+
+    (pr-str answer)))
+
+(defn- format-answers-map
+  [answers]
+  (->> answers
+       (sort-by (comp str key))
+       (map (fn [[k v]] (str k " -> " (format-answer v))))
+       (str/join ", ")))
+
+(defn- severity-rank
+  [sev]
+  (case sev
+    :fail 0
+    :warn 1
+    2))
+
+(defn- sort-findings
+  [findings]
+  (vec
+    (sort-by (fn [f]
+               [(severity-rank (:severity f))
+                (get-in f [:target :path] "")
+                (str (:rule-id f))
+                (str (:question-id f))])
+             findings)))
+
+(defn- sort-errors
+  [errors]
+  (vec
+    (sort-by (fn [e]
+               [(get-in e [:target :path] "")
+                (str (:rule-id e))
+                (str (:type e))])
+             errors)))
+
+(defn- sort-units
+  [units]
+  (vec
+    (sort-by (fn [u]
+               (if (map? u)
+                 [(get-in u [:target :path] "") (str (:rule-id u))]
+                 [(str u) ""]))
+             units)))
+
+(defn report-data
+  "Produce the canonical, deterministically ordered report data map shared by
+   EDN and JSON reporters (schema version 1)."
+  ([policy-result] (report-data policy-result {}))
+  ([{:keys [verdict exit-code strict? counts findings errors evaluated-units skipped-units]} _opts]
+   {:schema-version report-schema-version
+    :verdict verdict
+    :exit-code exit-code
+    :strict? (boolean strict?)
+    :counts {:fail (or (:fail counts) 0)
+             :warn (or (:warn counts) 0)
+             :errors (or (:errors counts) 0)
+             :evaluated (or (:evaluated counts) 0)
+             :cached (or (:cached counts) 0)
+             :skipped (or (:skipped counts) 0)}
+    :findings (sort-findings findings)
+    :errors (sort-errors errors)
+    :evaluated-units (sort-units evaluated-units)
+    :skipped-units (sort-units skipped-units)}))
+
+(defn- format-finding
+  [{:keys [severity target rule-id question-id message answer answers predicate]}]
+  (let [tag (str "[" (str/upper-case (name severity)) "]")
+        loc (:path target)
+        id-label (if question-id
+                   (str rule-id " / " question-id)
+                   (str rule-id " / :verdict"))
+        detail (if answer
+                 (str "Answer: " (format-answer answer) " | Gate: " (pr-str predicate))
+                 (str "Answers: " (format-answers-map answers) " | Gate: " (pr-str predicate)))]
+    (str tag " " loc " (" id-label ")\n"
+         "  " message "\n"
+         "  " detail)))
+
+(defn- format-error
+  [{:keys [type target rule-id message]}]
+  (let [loc (or (:path target) "<unknown>")]
+    (str "[ERROR] " loc
+         (when rule-id (str " (" rule-id ")"))
+         " — " (or type :solon/error) "\n"
+         "  " (or message "Evaluation failed closed."))))
+
+(defn format-terminal
+  "Render a policy-result map into a human-readable plain-text terminal report."
+  ([policy-result] (format-terminal policy-result {}))
+  ([{:keys [verdict strict? counts findings errors]} _opts]
+   (let [{:keys [fail warn evaluated cached skipped] err-cnt :errors} counts
+         cached (or cached 0)
+         header (str "Solon Verdict: " (str/upper-case (name verdict))
+                     " (fail: " fail
+                     ", warn: " warn
+                     ", errors: " err-cnt
+                     ", evaluated: " evaluated
+                     (when (pos? cached) (str ", cached: " cached))
+                     ", skipped: " skipped ")"
+                     (when (and strict? (= verdict :warn))
+                       " [strict: exit 1]"))
+         sorted-findings (sort-findings findings)
+         sorted-errors (sort-errors errors)
+         sections
+         (cond-> [header]
+           (seq sorted-findings)
+           (-> (conj "" "Findings:")
+               (into (map format-finding) sorted-findings))
+
+           (seq sorted-errors)
+           (-> (conj "" "Errors (fail-closed):")
+               (into (map format-error) sorted-errors))
+
+           (and (empty? sorted-findings) (empty? sorted-errors))
+           (conj "" (if (and (zero? evaluated) (pos? skipped))
+                      (str "Dry run complete: " skipped " rule/file unit(s) matched; no model calls executed.")
+                      "No violations found.")))]
+     (str/join "\n" sections))))
+
+(defn- md-escape-cell
+  [s]
+  (-> (str s)
+      (str/replace "|" "\\|")
+      (str/replace #"\r?\n" " ")))
+
+(defn- format-md-finding-row
+  [{:keys [severity target rule-id question-id message answer answers predicate]}]
+  (let [sev (str "**" (str/upper-case (name severity)) "**")
+        loc (str "`" (md-escape-cell (:path target)) "`")
+        rule-col (str "`" (md-escape-cell (if question-id
+                                             (str rule-id " / " question-id)
+                                             (str rule-id " / :verdict"))) "`")
+        detail (if answer
+                 (str (format-answer answer) " (gate `" (pr-str predicate) "`)")
+                 (str (format-answers-map answers) " (gate `" (pr-str predicate) "`)"))]
+    (str "| " sev
+         " | " loc
+         " | " rule-col
+         " | " (md-escape-cell message)
+         " | " (md-escape-cell detail) " |")))
+
+(defn- format-md-error-item
+  [{:keys [type target rule-id message]}]
+  (let [loc (or (:path target) "<unknown>")]
+    (str "- **ERROR** `" loc "`"
+         (when rule-id (str " (`" rule-id "`)"))
+         " — `" (or type :solon/error) "`: "
+         (or message "Evaluation failed closed."))))
+
+(defn format-markdown
+  "Render a policy-result map into a GitHub-Flavored Markdown report."
+  ([policy-result] (format-markdown policy-result {}))
+  ([{:keys [verdict strict? counts findings errors]} _opts]
+   (let [{:keys [fail warn evaluated cached skipped] err-cnt :errors} counts
+         cached (or cached 0)
+         sorted-findings (sort-findings findings)
+         sorted-errors (sort-errors errors)
+         heading (str "## Solon Verdict: **" (str/upper-case (name verdict)) "**"
+                      (when (and strict? (= verdict :warn))
+                        " *(strict: exit 1)*"))
+         summary (str "- **Fail:** " fail
+                      " | **Warn:** " warn
+                      " | **Errors:** " err-cnt
+                      " | **Evaluated:** " evaluated
+                      (when (pos? cached) (str " (" cached " cached)"))
+                      " | **Skipped:** " skipped)
+         sections
+         (cond-> [heading "" summary]
+           (seq sorted-findings)
+           (-> (conj "" "### Findings" ""
+                     "| Severity | File | Rule / Question | Message | Evidence |"
+                     "| --- | --- | --- | --- | --- |")
+               (into (map format-md-finding-row) sorted-findings))
+
+           (seq sorted-errors)
+           (-> (conj "" "### Errors (fail-closed)" "")
+               (into (map format-md-error-item) sorted-errors))
+
+           (and (empty? sorted-findings) (empty? sorted-errors))
+           (conj "" (if (and (zero? evaluated) (pos? skipped))
+                      (str "_Dry run complete: " skipped " rule/file unit(s) matched; no model calls executed._")
+                      "_No violations found._")))]
+     (str/join "\n" sections))))
+
+(defn format-edn
+  "Render a policy-result map as pretty-printed canonical EDN."
+  ([policy-result] (format-edn policy-result {}))
+  ([policy-result opts]
+   (let [data (report-data policy-result opts)]
+     #?(:clj (str/trim-newline (with-out-str (pprint/pprint data)))
+        :cljs (pr-str data)))))
+
+(defn- json-friendly
+  "Convert Clojure data into clean JSON-serializable values (preserving qualified
+   keywords like :solon/context-budget-exceeded as \"solon/context-budget-exceeded\")."
+  [x]
+  (cond
+    (keyword? x)
+    (if-let [ns-part (namespace x)]
+      (str ns-part "/" (name x))
+      (name x))
+
+    (map? x)
+    (into {} (map (fn [[k v]] [(json-friendly k) (json-friendly v)])) x)
+
+    (set? x)
+    (mapv json-friendly (sort-by pr-str x))
+
+    (sequential? x)
+    (mapv json-friendly x)
+
+    :else x))
+
+(defn format-json
+  "Render a policy-result map as a canonical JSON string."
+  ([policy-result] (format-json policy-result {}))
+  ([policy-result opts]
+   (let [data (json-friendly (report-data policy-result opts))]
+     #?(:clj (json/write-str data)
+        :cljs (js/JSON.stringify (clj->js data))))))
+
+(defn formatter-for
+  "Return the 2-arity formatter function for FMT (:terminal, :markdown, :edn, :json)."
+  [fmt]
+  (let [k (keyword (or fmt :terminal))]
+    (case k
+      :terminal format-terminal
+      :markdown format-markdown
+      :edn      format-edn
+      :json     format-json
+      (throw (ex-info (str "Unsupported report format: " fmt
+                           " (expected one of :terminal, :markdown, :edn, :json)")
+                      {:type :solon/invalid-config
+                       :format fmt})))))
+
+(defn format-report
+  "Format POLICY-RESULT using FMT (:terminal, :markdown, :edn, :json)."
+  ([fmt policy-result] (format-report fmt policy-result {}))
+  ([fmt policy-result opts]
+   ((formatter-for fmt) policy-result opts)))

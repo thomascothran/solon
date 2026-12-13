@@ -1,0 +1,53 @@
+(ns tech.thomascothran.solon.core.selector-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [tech.thomascothran.solon.core.selector :as selector]))
+
+(deftest normalize-path-test
+  (is (= "src/app/rules.clj" (selector/normalize-path "./src/app/rules.clj")))
+  (is (= "src/app/rules.clj" (selector/normalize-path "/src/app/rules.clj")))
+  (is (= "src/app/rules.clj" (selector/normalize-path "src\\app\\rules.clj"))))
+
+(deftest gitignore-parsing-test
+  (is (= ["target/" "*.log" "!important.log"]
+         (selector/parse-gitignore-lines
+           "# comment
+
+  target/ 
+*.log
+!important.log
+"))))
+
+(deftest select-files-with-globs-and-negation-test
+  (let [paths ["src/rules/tax.clj"
+               "src/app/rules/pricing.clj"
+               "src/app/rules/nested/discount.clj"
+               "src/app/rules/pricing_test.clj"
+               "src/app/rules/nested/discount_test.clj"
+               "src/app/rules.clj"
+               "src/app/other.clj"]]
+    (testing "matches nested rules and negates *_test.clj"
+      (is (= ["src/app/rules.clj"
+              "src/app/rules/nested/discount.clj"
+              "src/app/rules/pricing.clj"
+              "src/rules/tax.clj"]
+             (sort (selector/select-files ["src/**/rules/**.clj"
+                                           "src/**/rules.clj"
+                                           "!src/**/rules/**/*_test.clj"]
+                                          paths)))))
+    (testing "last match wins when re-including after negation"
+      (is (= ["src/app/rules/pricing.clj"
+              "src/app/rules/pricing_test.clj"]
+             (sort (selector/select-files ["src/app/rules/*.clj"
+                                           "!src/app/rules/*_test.clj"
+                                           "src/app/rules/pricing_test.clj"]
+                                          paths)))))))
+
+(deftest ignore-patterns-test
+  (let [ignores [".git/**" "target/" "node_modules" "*.log" "!keep.log"]]
+    (is (true? (selector/ignored? ignores ".git/HEAD")))
+    (is (true? (selector/ignored? ignores "target/classes/a.class")))
+    (is (true? (selector/ignored? ignores "pkg/target/out.js")))
+    (is (true? (selector/ignored? ignores "node_modules/foo/index.js")))
+    (is (true? (selector/ignored? ignores "logs/debug.log")))
+    (is (false? (selector/ignored? ignores "keep.log")))
+    (is (false? (selector/ignored? ignores "src/app/core.clj")))))

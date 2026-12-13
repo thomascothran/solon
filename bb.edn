@@ -1,0 +1,38 @@
+{:paths ["src" "test"]
+ :deps {tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}
+ :tasks
+ {solon {:doc "Run Solon CLI (pass flags after -- or directly)"
+         :requires ([tech.thomascothran.solon.cli :as cli])
+         :task (System/exit (cli/run-cli *command-line-args*))}
+
+  test {:doc "Run all unit, model-checking, and end-to-end tests"
+        :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}}
+        :requires ([clojure.test :as t]
+                   [tech.thomascothran.solon.core.config-test]
+                   [tech.thomascothran.solon.core.selector-test]
+                   [tech.thomascothran.solon.core.predicates-test]
+                   [tech.thomascothran.solon.core.policy-test]
+                   [tech.thomascothran.solon.core.decisions-test]
+                   [tech.thomascothran.solon.core.engine-test]
+                   [tech.thomascothran.solon.core.engine.declarative-unit-test]
+                   [tech.thomascothran.solon.core.engine.adapters-test]
+                   [tech.thomascothran.solon.core.report-test]
+                   [tech.thomascothran.solon.cache.fs-test]
+                   [tech.thomascothran.solon.host.fs-test]
+                   [tech.thomascothran.solon.api-test]
+                   [tech.thomascothran.solon.cli-test])
+        :task (let [res (t/run-tests 'tech.thomascothran.solon.core.config-test
+                                     'tech.thomascothran.solon.core.selector-test
+                                     'tech.thomascothran.solon.core.predicates-test
+                                     'tech.thomascothran.solon.core.policy-test
+                                     'tech.thomascothran.solon.core.decisions-test
+                                     'tech.thomascothran.solon.core.engine-test
+                                     'tech.thomascothran.solon.core.engine.declarative-unit-test
+                                     'tech.thomascothran.solon.core.engine.adapters-test
+                                     'tech.thomascothran.solon.core.report-test
+                                     'tech.thomascothran.solon.cache.fs-test
+                                     'tech.thomascothran.solon.host.fs-test
+                                     'tech.thomascothran.solon.api-test
+                                     'tech.thomascothran.solon.cli-test)]
+                (when (pos? (+ (:fail res) (:error res)))
+                  (System/exit 1)))}}}

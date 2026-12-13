@@ -1,0 +1,21 @@
+{[:pure-domain-rules "src/app/rules/pricing.clj"]
+ {:impl-language {:type :noul :noul 0.04}
+  :domain-clarity {:type :score :score 4.8 :confidence 0.94}}
+
+ [:pure-domain-rules "src/app/rules/leaky_sql.clj"]
+ {:impl-language {:type :noul :noul 0.93}
+  :domain-clarity {:type :score :score 1.7 :confidence 0.91}}
+
+ [:ledger-slice-placement "src/app/domain/ledger/invoice_dunning.clj"]
+ {:owner {:type :choice
+          :choice :billing
+          :probabilities {:ledger 0.12 :billing 0.72 :auth 0.16}
+          :confidence 0.72}}
+
+ [:no-io-except-logging "src/app/service/audit.clj"]
+ {:does-io {:type :noul :noul 0.65}
+  :logging-only {:type :noul :noul 0.92}}
+
+ [:no-io-except-logging "src/app/service/checkout.clj"]
+ {:does-io {:type :noul :noul 0.94}
+  :logging-only {:type :noul :noul 0.10}}}

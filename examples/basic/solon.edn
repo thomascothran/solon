@@ -1,0 +1,54 @@
+{:ignore [".git/**" "target/**" "node_modules/**" "mock-responses.edn"]
+
+ :provider {:type :openrouter
+            :model "typesafe/jev-1.14"}
+
+ :catalogs
+ {:domains {:ledger  "Double-entry accounting, journal entries, posting, balances"
+            :billing "Invoices, subscriptions, payment terms, dunning"
+            :auth    "Users, sessions, roles, permissions"}}
+
+ :rules
+ [{:id :pure-domain-rules
+   :files ["src/**/rules/**.clj"
+           "src/**/rules.clj"
+           "!src/**/rules/**/*_test.clj"]
+   :questions
+   {:impl-language
+    {:type :noul
+     :ask "Does this file use implementation/infrastructure language (SQL, HTTP, queues, frameworks) rather than business/domain language?"
+     :warn [:>= 0.50]
+     :fail [:>= 0.80]
+     :message "Rules files should speak in domain language, not implementation terms."}
+
+    :domain-clarity
+    {:type :score
+     :ask "How clearly does this code express business rules in domain terms?"
+     :levels ["Opaque implementation details"
+              "Mostly implementation with some domain terms"
+              "Mixed domain and implementation"
+              "Clear domain language with minor leaks"
+              "Pure, idiomatic business/domain language"]
+     :warn [:< 3.5]
+     :fail [:< 2.0]}}}
+
+  {:id :ledger-slice-placement
+   :files ["src/**/domain/ledger/**/*.clj" "!src/**/schema.clj"]
+   :questions
+   {:owner
+    {:type :choice
+     :ask "Which domain owns this business file?"
+     :options :domains
+     :warn {:not :ledger :p [:>= 0.55]}
+     :fail {:not :ledger :p [:>= 0.80]}
+     :message "Files under domain/ledger/ must belong to the :ledger domain."}}}
+
+  {:id :no-io-except-logging
+   :files ["src/**/service/**/*.clj"]
+   :questions
+   {:does-io      {:type :noul :ask "Does this code perform I/O (network, filesystem, database, env, clock)?"}
+    :logging-only {:type :noul :ask "Is all I/O in this code limited strictly to logging/telemetry?"}}
+   :verdict
+   {:warn [:and [:>= :does-io 0.50] [:< :logging-only 0.70]]
+    :fail [:and [:>= :does-io 0.80] [:< :logging-only 0.50]]}
+   :message "Service modules may not perform direct I/O other than logging."}]}

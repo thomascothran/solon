@@ -1,0 +1,147 @@
+(ns tech.thomascothran.solon.core.decisions-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [tech.thomascothran.pavlov.ai :as ai]
+            [tech.thomascothran.pavlov.ai.json :as json]
+            [tech.thomascothran.pavlov.ai.provider :as ai-provider]
+            [tech.thomascothran.solon.core.decisions :as decisions]))
+
+(def sample-rule
+  {:id :sample
+   :files ["src/**/*.clj"]
+   :scope :file
+   :questions
+   {:impl {:type :noul
+           :ask "Uses implementation language?"
+           :fail [:>= 0.80]}
+    :clarity {:type :score
+              :ask "How clear is the domain language?"
+              :levels ["Opaque" "Weak" "Mixed" "Clear" "Pure"]
+              :warn [:< 3.5]}
+    :owner {:type :choice
+            :ask "Which domain owns this?"
+            :options {:ledger "Accounting" :billing "Invoices"}
+            :fail {:not :ledger :p [:>= 0.80]}}}})
+
+(deftest build-input-and-budget-check-test
+  (testing "maps Solon :ask/:options/:levels to pavlov-ai Decisions :instructions/:criteria"
+    (let [input (decisions/build-input
+                 {:rule sample-rule
+                  :target {:path "src/a.clj" :scope :file}
+                  :state "(ns a)"})
+          qs (:questions input)]
+      (is (= "File: src/a.clj\n\n(ns a)" (:state input)))
+      (is (= {:type :noul :instructions "Uses implementation language?"}
+             (:impl qs)))
+      (is (= {:type :score
+              :instructions "How clear is the domain language?"
+              :criteria ["Opaque" "Weak" "Mixed" "Clear" "Pure"]}
+             (:clarity qs)))
+      (is (= {:type :choice
+              :instructions "Which domain owns this?"
+              :criteria {:ledger "Accounting" :billing "Invoices"}}
+             (:owner qs)))))
+
+  (testing "pre-flight check-budget fails closed without truncating when exceeding max-bytes"
+    (let [res (decisions/check-budget {:rule sample-rule
+                                       :target {:path "src/huge.clj" :scope :file}
+                                       :state (apply str (repeat 200 "x"))}
+                                      {:max-bytes 50})]
+      (is (false? (:ok? res)))
+      (is (= :solon/context-budget-exceeded (get-in res [:error :type])))))
+
+  (testing "pre-flight check-budget fails closed when exceeding max-chars"
+    (let [res (decisions/check-budget {:rule sample-rule
+                                       :target {:path "src/huge.clj" :scope :file}
+                                       :state "0123456789"}
+                                      {:max-chars 5})]
+      (is (false? (:ok? res)))
+      (is (= :solon/context-budget-exceeded (get-in res [:error :type])))))
+
+  (testing "build-answer-schema produces value-equal schemas across calls (model-checker safe)"
+    (is (= (decisions/build-answer-schema sample-rule)
+           (decisions/build-answer-schema sample-rule)))))
+
+(deftest pavlov-ai-openrouter-and-typesafe-integration-test
+  (let [wire-answers {:impl {:type "noul" :noul 0.85}
+                      :clarity {:type "score"
+                                :score 2.5
+                                :confidence 0.8
+                                :legend {:0 "Opaque" :4 "Pure"}
+                                :probabilities {:0 0.0 :1 0.1 :2 0.4 :3 0.4 :4 0.1}}
+                      :owner {:type "choice"
+                              :choice "billing"
+                              :confidence 0.88
+                              :probabilities {:ledger 0.12 :billing 0.88}}}
+        input (decisions/build-input {:rule sample-rule
+                                      :target {:path "src/a.clj" :scope :file}
+                                      :state "(ns a)"})
+        schema (decisions/build-answer-schema sample-rule)]
+
+    (testing "OpenRouter Decisions via pavlov-ai validates and normalizes 0-based score (2.5 -> 3.5)"
+      (let [captured (atom nil)
+            fake-post (fn [url opts]
+                        (reset! captured {:url url :opts opts})
+                        {:status 200
+                         :body (json/write-str {:answers wire-answers})})
+            raw (ai/call! {:provider :openrouter-decisions
+                           :provider-options {:model "typesafe/jev-1.14"
+                                              :api-key "sk-secret-do-not-echo"
+                                              :post! fake-post}
+                           :input input
+                           :schema schema})
+            answers (decisions/normalize-answers sample-rule raw)]
+        (is (not (ai-provider/anomaly? raw)))
+        (is (= "https://openrouter.ai/api/alpha/decisions" (:url @captured)))
+        (is (= 0.85 (get-in answers [:impl :noul])))
+        (is (= 3.5 (get-in answers [:clarity :score])) "0-based 2.5 maps to 1-based 3.5")
+        (is (= 2.5 (get-in answers [:clarity :raw-score])))
+        (is (= :billing (get-in answers [:owner :choice])))
+        (is (= 0.88 (get-in answers [:owner :probabilities :billing])))))
+
+    (testing "TypeSafe Decisions via pavlov-ai validates and normalizes identically"
+      (let [captured (atom nil)
+            fake-post (fn [url opts]
+                        (reset! captured {:url url :opts opts})
+                        {:status 200
+                         :body (json/write-str {:answers wire-answers})})
+            raw (ai/call! {:provider :typesafe-decisions
+                           :provider-options {:model "jev-1.14"
+                                              :api-key "ts-secret"
+                                              :post! fake-post}
+                           :input input
+                           :schema schema})
+            answers (decisions/normalize-answers sample-rule raw)]
+        (is (not (ai-provider/anomaly? raw)))
+        (is (= "https://api.typesafe.ai/v1/systemone" (:url @captured)))
+        (is (= 3.5 (get-in answers [:clarity :score])))))
+
+    (testing "HTTP 413 anomaly maps to :solon/context-budget-exceeded and never echoes API key"
+      (let [secret "sk-super-secret-token-999"
+            anomaly (ai/call! {:provider :openrouter-decisions
+                               :provider-options {:model "typesafe/jev-1.14"
+                                                  :api-key secret
+                                                  :post! (fn [_ _] {:status 413 :body "payload too large"})}
+                               :input input
+                               :schema schema})
+            err (decisions/anomaly->error :sample {:path "src/a.clj"} anomaly)]
+        (is (ai-provider/anomaly? anomaly))
+        (is (= :solon/context-budget-exceeded (:type err)))
+        (is (not (str/includes? (:message err) secret)))))
+
+    (testing "out-of-range probability fails Malli schema validation and maps to :solon/invalid-response"
+      (let [single-rule (update sample-rule :questions select-keys [:impl])
+            anomaly (ai/call! {:provider :openrouter-decisions
+                               :provider-options {:model "typesafe/jev-1.14"
+                                                  :post! (fn [_ _]
+                                                           {:status 200
+                                                            :body (json/write-str
+                                                                    {:answers {:impl {:type "noul" :noul 1.5}}})})}
+                               :input (decisions/build-input {:rule single-rule
+                                                              :target {:path "src/a.clj" :scope :file}
+                                                              :state "(ns a)"})
+                               :schema (decisions/build-answer-schema single-rule)})
+            err (decisions/anomaly->error :sample {:path "src/a.clj"} anomaly)]
+        (is (ai-provider/anomaly? anomaly))
+        (is (= :schema-violation (:kind anomaly)))
+        (is (= :solon/invalid-response (:type err)))))))

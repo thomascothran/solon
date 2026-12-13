@@ -1,0 +1,12 @@
+# Clojure / Babashka / LSP / clj-kondo caches
+.cpcache/
+.clj-kondo/.cache/
+.clj-kondo/imports/
+.clj-kondo/inline-configs/
+.lsp/.cache/
+.nrepl-port
+target/
+
+# Solon local cache
+.solon-cache/
+**/.solon-cache/
