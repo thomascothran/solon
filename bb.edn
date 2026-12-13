@@ -1,11 +1,11 @@
-{:paths ["src" "test"]
- :deps {tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}
+{:deps {tech.thomascothran/solon {:local/root "."}}
  :tasks
  {solon {:doc "Run Solon CLI (pass flags after -- or directly)"
          :requires ([tech.thomascothran.solon.cli :as cli])
          :task (System/exit (cli/run-cli *command-line-args*))}
 
   test {:doc "Run all unit, model-checking, and end-to-end tests"
+        :extra-paths ["test"]
         :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}}
         :requires ([clojure.test :as t]
                    [tech.thomascothran.solon.core.config-test]

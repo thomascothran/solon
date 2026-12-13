@@ -1,0 +1,8 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}
+        babashka/fs {:mvn/version "0.5.33"}
+        tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}
+ :aliases
+ {:solon {:main-opts ["-m" "tech.thomascothran.solon.cli"]}
+  :test {:extra-paths ["test"]
+         :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}}}}}
