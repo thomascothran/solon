@@ -11,6 +11,10 @@ Remaining planned work beyond the shipped file-, symbol-, and graph-scoped engin
 - **Git scoping flags:** `--commit <ref>` (reads at `<ref>`), `--diff <A..B | A...B | ref>` (reads at right-hand ref for ranges, or working tree + untracked for a single ref), `--base <ref>` (committed PR diff `<ref>...HEAD`, composable with `--working` for branch + local WIP), `--working` (uncommitted changes vs `HEAD` + untracked), and `--staged` (staged index via `git cat-file blob :<path>`).
 - **Tiered confidence predicates:** `:noul` supports numeric thresholds, `:choice` supports `{:is :not :in :p :confidence}`, and `:score` supports both shorthand numeric vectors (`[:< 3.5]`) and map predicates (`{:score [:< 3.0] :confidence [:>= 0.80]}`) inline and inside compound `:verdict` expressions; `:fail` always takes precedence over `:warn`.
 - **Clojure extractor & symbol scopes:** Capability-driven extraction (`:file`-only configs never invoke `clj-kondo`); uses in-process `clj-kondo.core/run!` when on classpath or shells out to `clj-kondo` on `PATH` (honoring `.clj-kondo/config.edn` `:lint-as`), paired with `edamame` for exact AST/source/docstring locations, `.cljc` deduplication, and fail-closed parse errors (`:solon/parse-error`). Volatile `:location` is omitted from decision-model `:state` and SHA-256 cache keys so shifted line numbers preserve cache hits while findings report exact `file:line:col (symbol)`.
+- **Credentials:** Host-side resolution in `host/credentials.clj` checks only explicit `:api-key` and standard environment variables (`OPENROUTER_API_KEY` / `TYPESAFE_API_KEY`), never external agent auth files.
+- **Deterministic & hybrid transitive graph rules:** Pure deterministic checks (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`) run with zero model calls or API keys. Hybrid `:graph` rules (`:edges :require | :call`) classify each reachable leaf once through the standard cache/budget/model pipeline (suppressing raw leaf findings on non-root files) and propagate taint deterministically via BFS with concrete shortest-path `:trace` evidence.
+- **Git hunk filtering & graph context:** Git-scoped runs parse unified `-U0` diff hunks to filter symbol scopes (`:public-fn`, `:fn`, `:docstring`) to modified definitions, and automatically load surrounding Clojure files from the active Git snapshot whenever `:clojure/graph` capability is required.
+- **Custom Pavlov plugins & policy routers:** `:plugins` (guard or `:await? true` contributor bthreads) and `:policy` routers resolve qualified symbols via `requiring-resolve` (failing closed with exit `2`). Live per-unit bthreads are short-circuit-aware so plugins can skip units without model calls or hot-state leaks.
 - **Portability:** Pure `.cljc` core (no JVM-only APIs) behind thin Babashka/JVM host adapters so Squint JS remains viable later.
 
 ---
@@ -53,10 +57,23 @@ Remaining planned work beyond the shipped file-, symbol-, and graph-scoped engin
 
 ## Milestone 6 — Standalone CLI Packaging, Additional Providers & Built-In Presets
 
-- [ ] Package Solon for convenient standalone CLI installation (e.g., `bbin` / executable entrypoint) so `solon` can be invoked directly from any repository
-- [ ] Extend `pavlov-ai` provider presets/config for additional local or chat/CLI decision backends as needed
-- [ ] Ship out-of-the-box Clojure rule presets (purity & domain language, DB isolation, module encapsulation, vertical-slice placement, docstring discipline)
-- [ ] **Verify:** Shared provider contract suite and preset smoke tests
+- [ ] **Standalone CLI packaging (`bbin` + executable entrypoint):**
+  - Add a `bbin`-installable entrypoint (`:bbin/bin` in `bb.edn` + thin CLI wrapper/entrypoint) so `bbin install io.github.thomascothran/solon` or `bbin install .` exposes a `solon` command runnable from any repository
+  - Add `--version` / `-v` and verify `--root`, `solon.edn`, `.solon-cache`, and Git scope resolve relative to the caller's working directory
+  - Document standalone installation (`bbin`, `deps.edn`, `bb.edn`) in `README.md`
+- [ ] **Additional `pavlov-ai` decision backends & provider config:**
+  - Expose provider options (`:base-url`, `:timeout-ms`, `:extra-body`) for custom/self-hosted Decisions API endpoints (e.g., local Jev/TypeSafe servers)
+  - Wire additional `pavlov-ai` backends (`:openai-compatible` for local Ollama/vLLM/OpenAI-compatible models, plus optional `:claude-cli` / `:pi-cli` structured decision adapters with explicit JSON schema prompting and Malli validation, failing closed on missing binaries or malformed output)
+  - Keep disk cache keys partitioned cleanly by effective provider + model + structured input
+- [ ] **Built-in Clojure rule presets (`:presets` in `solon.edn`):**
+  - Implement pure `core/presets.cljc` shipping composable, parameterized out-of-the-box rules:
+    1. `:clojure/domain-purity` — domain language & purity (`:noul` + `:score`)
+    2. `:clojure/db-isolation` — hybrid transitive require/call-graph DB/I/O isolation
+    3. `:clojure/module-encapsulation` — deterministic `domain/*/**` encapsulation
+    4. `:clojure/vertical-slice-placement` — `:choice` placement check backed by a user's `:catalogs` domain catalog
+    5. `:clojure/docstring-discipline` — `:docstring` scope quality check (what/when/not-how + missing docstrings)
+  - Support declarative `:presets` in `solon.edn` (keyword shorthand or parameterized maps with overrides/exclusions), expanded purely inside `core/config.cljc`
+- [ ] **Verify:** Shared provider contract suite (normalization, budget guard, anomaly fail-closed, cache partitioning), cross-directory `bbin`/CLI invocation tests, and end-to-end smoke tests for all 5 built-in presets
 
 ---
 
