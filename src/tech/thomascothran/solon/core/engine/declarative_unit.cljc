@@ -24,25 +24,31 @@
      monolith that cannot compose or short-circuit alongside custom rule
      bthreads."
   (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.predicates :as predicates]
             [tech.thomascothran.solon.core.selector :as selector]))
 
 (defn match-rule-units
-  "Match configured rules against extracted file facts, returning an ordered
-   vector of evaluation units {:unit-id :rule :target :content}."
-  [rules files]
-  (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
-        all-paths (vec (sort (keys files-by-path)))]
-    (vec
-      (for [rule rules
-            matched-path (selector/select-files (:files rule) all-paths)
-            :let [file-fact (get files-by-path matched-path)]]
-        {:unit-id [(:id rule) matched-path]
-         :rule rule
-         :target {:path matched-path
-                  :scope (:scope rule)}
-         :content (:content file-fact)}))))
+  "Match configured rules against extracted file facts and optional resolved contexts,
+   returning an ordered vector of evaluation units {:unit-id :rule :target :content :context}."
+  ([rules files] (match-rule-units rules files {}))
+  ([rules files resolved-contexts]
+   (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
+         all-paths (vec (sort (keys files-by-path)))]
+     (vec
+       (for [rule rules
+             :let [matched-paths (selector/select-files (:files rule) all-paths)
+                   rule-context (when (seq matched-paths)
+                                  (config/resolve-rule-context rule resolved-contexts))]
+             matched-path matched-paths
+             :let [file-fact (get files-by-path matched-path)]]
+         (cond-> {:unit-id [(:id rule) matched-path]
+                  :rule rule
+                  :target {:path matched-path
+                           :scope (:scope rule)}
+                  :content (:content file-fact)}
+           (some? rule-context) (assoc :context rule-context)))))))
 
 (defn make-unsupported-scope-bthread
   "Fail closed when a rule targets a scope not yet implemented."
@@ -100,7 +106,7 @@
 (defn make-model-evaluated-bthread
   "On model success for this unit, normalize wire answers, evaluate predicates,
    store in cache (cold), and emit :solon/unit-evaluated; exit cleanly on failure."
-  [{:keys [unit-id rule target content]}]
+  [{:keys [unit-id rule target content context]}]
   (let [rule-id (:id rule)
         evaluated-type [:solon/model-evaluated unit-id]
         failed-type [:solon/model-failed unit-id]]
@@ -113,12 +119,13 @@
                           (decisions/normalize-answers rule (:data event))
                           (:answers event))
                 findings (predicates/evaluate-rule rule target answers)]
-            {:bid {:request #{{:type :solon/cache-store
-                               :unit-id unit-id
-                               :rule rule
-                               :target target
-                               :state content
-                               :answers answers}}}
+            {:bid {:request #{(cond-> {:type :solon/cache-store
+                                       :unit-id unit-id
+                                       :rule rule
+                                       :target target
+                                       :state content
+                                       :answers answers}
+                                (some? context) (assoc :context context))}}
              :state {:answers answers
                      :findings findings}})
           {:bid nil}))
@@ -157,7 +164,7 @@
 (defn make-budget-ok-bthread
   "When budget check succeeds, request pavlov-ai model evaluation and spawn
    model-outcome bthreads; exit cleanly on budget overflow."
-  [{:keys [unit-id rule target content] :as unit}]
+  [{:keys [unit-id rule target content context] :as unit}]
   (let [ok-type [:solon/budget-ok unit-id]
         exceeded-type [:solon/budget-exceeded unit-id]]
     (b/scenario
@@ -170,7 +177,8 @@
                              :call-id unit-id
                              :input (decisions/build-input {:rule rule
                                                             :target target
-                                                            :state content})
+                                                            :state content
+                                                            :context context})
                              :schema (decisions/build-answer-schema rule)
                              :success-event-type [:solon/model-evaluated unit-id]
                              :failure-event-type [:solon/model-failed unit-id]
@@ -185,13 +193,14 @@
 
 (defn make-cache-lookup-bthread
   "Initiate evaluation cache lookup for a live unit."
-  [{:keys [unit-id rule target content]}]
+  [{:keys [unit-id rule target content context]}]
   (b/scenario
-   [{:request #{{:type :solon/cache-lookup
-                 :unit-id unit-id
-                 :rule rule
-                 :target target
-                 :state content}}
+   [{:request #{(cond-> {:type :solon/cache-lookup
+                         :unit-id unit-id
+                         :rule rule
+                         :target target
+                         :state content}
+                  (some? context) (assoc :context context))}
      :hot true}]))
 
 (defn make-cache-hit-bthread
@@ -221,7 +230,7 @@
 (defn make-cache-miss-bthread
   "On cache miss for this unit, request pre-flight budget check and spawn
    budget-outcome bthreads; exit cleanly on cache hit."
-  [{:keys [unit-id rule target content] :as unit}]
+  [{:keys [unit-id rule target content context] :as unit}]
   (let [hit-type [:solon/cache-hit unit-id]
         miss-type [:solon/cache-miss unit-id]]
     (b/scenario
@@ -229,11 +238,12 @@
        :hot true}
       (fn [{:keys [event]}]
         (if (= miss-type (:type event))
-          {:bid {:request #{{:type :solon/check-budget
-                             :unit-id unit-id
-                             :rule rule
-                             :target target
-                             :state content}}
+          {:bid {:request #{(cond-> {:type :solon/check-budget
+                                     :unit-id unit-id
+                                     :rule rule
+                                     :target target
+                                     :state content}
+                              (some? context) (assoc :context context))}
                  :bthreads {[::budget-exceeded unit-id] (make-budget-exceeded-bthread unit)
                             [::budget-ok unit-id]       (make-budget-ok-bthread unit)}
                  :hot true}}

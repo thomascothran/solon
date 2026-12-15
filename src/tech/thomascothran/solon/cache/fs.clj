@@ -22,7 +22,7 @@
             [tech.thomascothran.solon.core.decisions :as decisions])
   (:import [java.security MessageDigest]))
 
-(def cache-version 1)
+(def cache-version 2)
 
 (defn- canonicalize
   "Recursively sort maps so pr-str produces a deterministic representation."
@@ -58,9 +58,9 @@
 
 (defn cache-key
   "Compute deterministic SHA-256 cache key for an evaluation unit and provider/model."
-  [{:keys [rule target state provider model]}]
+  [{:keys [rule target state context provider model]}]
   (let [effective-model (or (:model rule) model)
-        input (decisions/build-input {:rule rule :target target :state state})
+        input (decisions/build-input {:rule rule :target target :state state :context context})
         payload (canonicalize {:cache-version cache-version
                                :provider (keyword (or provider :unknown))
                                :model (str effective-model)
@@ -126,6 +126,7 @@
                 (cache-key {:rule rule
                             :target (:target event)
                             :state (:state event)
+                            :context (:context event)
                             :provider provider
                             :model model})
                 (catch Exception _ nil))
@@ -155,6 +156,7 @@
                 (cache-key {:rule rule
                             :target target
                             :state (:state event)
+                            :context (:context event)
                             :provider provider
                             :model model})
                 (catch Exception _ nil))]

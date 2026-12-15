@@ -24,17 +24,23 @@
   (:require [tech.thomascothran.pavlov.bthread :as b]))
 
 (defn make-extractor-bthread
-  "Host-adapter bthread handling :solon/extract-facts using an injected extract-fn."
+  "Host-adapter bthread handling :solon/extract-facts using an injected extract-fn.
+   extract-fn may return either a sequence of file facts [{:path :content} ...]
+   or a map {:files [...] :contexts {spec -> resolved-value}}."
   [extract-fn]
   (b/scenario
    [{:wait-on #{:solon/extract-facts}}
     (fn [{:keys [event state]}]
-      (let [files (extract-fn {:root (:root event)
-                               :ignore (:ignore event)})]
+      (let [res (extract-fn {:root (:root event)
+                             :ignore (:ignore event)
+                             :context-specs (:context-specs event)})
+            files (if (map? res) (:files res) res)
+            contexts (if (map? res) (or (:contexts res) {}) {})]
         {:bid {:wait-on #{:solon/extract-facts}
                :bthreads {[::facts-resp state]
                           (b/scenario [{:request #{{:type :solon/facts-extracted
-                                                    :files files}}}])}}
+                                                    :files files
+                                                    :contexts contexts}}}])}}
          :state (inc state)
          :next-step :current}))]
    {:initial-state 0}))

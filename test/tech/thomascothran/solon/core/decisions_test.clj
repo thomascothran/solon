@@ -30,7 +30,24 @@
                   :target {:path "src/a.clj" :scope :file}
                   :state "(ns a)"})
           qs (:questions input)]
-      (is (= "File: src/a.clj\n\n(ns a)" (:state input)))
+      (is (= {:target {:path "src/a.clj"
+                       :scope :file
+                       :content "(ns a)"}}
+             (:state input)))
+      (let [input-with-ctx (decisions/build-input
+                            {:rule sample-rule
+                             :target {:path "src/a.clj" :scope :file}
+                             :state "(ns a)"
+                             :context {:domains "# Domains"
+                                       :all-domains {"docs/domains/billing.md" "# Billing"
+                                                     "docs/domains/stocking.md" "# Stocking"}}})]
+        (is (= {:target {:path "src/a.clj"
+                         :scope :file
+                         :content "(ns a)"}
+                :context {:domains "# Domains"
+                          :all-domains {"docs/domains/billing.md" "# Billing"
+                                        "docs/domains/stocking.md" "# Stocking"}}}
+               (:state input-with-ctx))))
       (is (= {:type :noul :instructions "Uses implementation language?"}
              (:impl qs)))
       (is (= {:type :score
@@ -50,13 +67,25 @@
       (is (false? (:ok? res)))
       (is (= :solon/context-budget-exceeded (get-in res [:error :type])))))
 
-  (testing "pre-flight check-budget fails closed when exceeding max-chars"
+  (testing "pre-flight check-budget fails closed when exceeding max-chars (including :context)"
     (let [res (decisions/check-budget {:rule sample-rule
                                        :target {:path "src/huge.clj" :scope :file}
                                        :state "0123456789"}
-                                      {:max-chars 5})]
+                                      {:max-chars 5})
+          small-ok (decisions/check-budget {:rule sample-rule
+                                            :target {:path "src/a.clj" :scope :file}
+                                            :state "(ns a)"}
+                                           {:max-chars 200})
+          ctx-too-big (decisions/check-budget {:rule sample-rule
+                                               :target {:path "src/a.clj" :scope :file}
+                                               :state "(ns a)"
+                                               :context {:domains (apply str (repeat 300 "d"))}}
+                                              {:max-chars 200})]
       (is (false? (:ok? res)))
-      (is (= :solon/context-budget-exceeded (get-in res [:error :type])))))
+      (is (= :solon/context-budget-exceeded (get-in res [:error :type])))
+      (is (true? (:ok? small-ok)))
+      (is (false? (:ok? ctx-too-big)))
+      (is (= :solon/context-budget-exceeded (get-in ctx-too-big [:error :type])))))
 
   (testing "build-answer-schema produces value-equal schemas across calls (model-checker safe)"
     (is (= (decisions/build-answer-schema sample-rule)
@@ -93,6 +122,9 @@
             answers (decisions/normalize-answers sample-rule raw)]
         (is (not (ai-provider/anomaly? raw)))
         (is (= "https://openrouter.ai/api/alpha/decisions" (:url @captured)))
+        (let [sent-body (json/read-str (get-in @captured [:opts :body]))]
+          (is (= {:path "src/a.clj" :scope "file" :content "(ns a)"}
+                 (get-in sent-body [:state :target]))))
         (is (= 0.85 (get-in answers [:impl :noul])))
         (is (= 3.5 (get-in answers [:clarity :score])) "0-based 2.5 maps to 1-based 3.5")
         (is (= 2.5 (get-in answers [:clarity :raw-score])))

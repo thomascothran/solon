@@ -76,6 +76,33 @@ Create a `solon.edn` file at your project root. Each rule selects files with git
 
 You can also combine multiple questions into a single rule-level `:verdict` using `:and`, `:or`, and `:not` (for example, allowing logging while forbidding other side effects — see [examples/basic/solon.edn](examples/basic/solon.edn)).
 
+### External Context Documents (`:contexts`)
+
+Decision models receive structured `:state` (`{:target {:path ... :scope ... :content ...}}`). When rules need authoritative background docs (such as domain guides or ADRs) without pasting them into `solon.edn`, declare reusable `:contexts` and opt in per rule via `:context`:
+
+```clojure
+{:contexts
+ {:domains      {:file "docs/domains.md"}
+  :all-domains  {:files ["docs/domains/*.md" "!docs/domains/wip-*.md"]}
+  :domain-specs {:files {:billing  "docs/domains/billing.md"
+                         :stocking "docs/domains/stocking.md"}}}
+
+ :rules
+ [{:id :billing-slice-placement
+   :files ["src/**/domain/billing/**/*.clj"]
+   :context [:domains :all-domains]
+   ;; Or map form for aliasing / inline specs:
+   ;; :context {:domains :domains :local {:file "docs/billing-local.md"}}
+   :questions
+   {:owner {:type :choice
+            :ask "Which domain owns this file?"
+            :options :domains
+            :fail {:not :billing :p [:>= 0.80]}}}}]}
+```
+
+- Globbed `:files [...]` contexts resolve to a map keyed by normalized repo-relative path (e.g. `"docs/domains/billing.md"`).
+- Context files are loaded from the **same source** as target code (`--commit`, `--base`, `--diff`, `--staged`, or working tree), included in the SHA-256 disk cache key (editing a doc invalidates only rules that attach it), and fail closed (exit `2`) if missing, empty, or outside `--root`.
+
 ### CLI
 
 Run Solon with Babashka (`bb solon`) or JVM Clojure (`clj -M:solon`):

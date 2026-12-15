@@ -27,7 +27,8 @@
              res (try
                    (budget-fn {:rule (:rule event)
                                :target (:target event)
-                               :state (:state event)})
+                               :state (:state event)
+                               :context (:context event)})
                    (catch #?(:clj Exception :cljs :default) e
                      {:ok? false
                       :error {:type (or (:type (ex-data e)) :solon/context-budget-exceeded)

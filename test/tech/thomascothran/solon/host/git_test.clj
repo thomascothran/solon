@@ -469,3 +469,105 @@
                (catch clojure.lang.ExceptionInfo e e))]
       (is (some? ex))
       (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+(deftest git-context-resolution-matches-active-source-test
+  (with-temp-dir "solon-git-ctx-"
+    (fn [repo]
+      (init-repo! repo)
+      (write-file! repo "docs/domains.md" "# Domains commit-1")
+      (write-file! repo "docs/domains/billing.md" "# Billing commit-1")
+      (write-file! repo "src/billing.clj" "(ns billing) ;; v1")
+      (write-file! repo "solon.edn"
+                   (pr-str
+                    {:provider {:type :openrouter :model "typesafe/jev-1.14"}
+                     :contexts {:domains {:file "docs/domains.md"}
+                                :all-domains {:files ["docs/domains/*.md"]}}
+                     :rules [{:id :billing-check
+                              :files ["src/**/*.clj"]
+                              :context [:domains :all-domains]
+                              :questions {:ok {:type :noul :ask "Matches domain?" :fail [:< 0.5]}}}]}))
+      (let [c1 (commit-all! repo "Initial commit with v1 docs")]
+        ;; Branch with code change (docs untouched on branch vs main)
+        (git! repo "checkout" "-b" "feat")
+        (write-file! repo "src/billing.clj" "(ns billing) ;; v2 on branch")
+        (write-file! repo "docs/domains/stocking.md" "# Stocking commit-2")
+        (let [_c2 (commit-all! repo "Branch changes")]
+          ;; Stage v3 edits, then leave v4 unstaged edits + untracked doc in working tree
+          (write-file! repo "docs/domains.md" "# Domains staged-v3")
+          (write-file! repo "src/billing.clj" "(ns billing) ;; staged-v3")
+          (git! repo "add" "docs/domains.md" "src/billing.clj")
+          (write-file! repo "docs/domains.md" "# Domains working-v4")
+          (write-file! repo "docs/domains/untracked.md" "# Untracked working doc")
+          (write-file! repo "src/billing.clj" "(ns billing) ;; working-v4")
+
+          (let [run-capture
+                (fn [opts]
+                  (let [seen (atom [])
+                        http-stub (fn [_url {:keys [body]}]
+                                    (swap! seen conj (json/read-str body))
+                                    {:status 200
+                                     :body (json/write-str
+                                            {:answers {:ok {:type "noul" :noul 0.95}}})})]
+                    (api/check! (merge {:root repo
+                                        :provider :openrouter
+                                        :cache? false
+                                        :http-post-fn http-stub}
+                                       opts))
+                    @seen))]
+
+            (testing "--commit reads context docs at the historical commit, ignoring dirty working tree"
+              (let [reqs (run-capture {:commit c1})
+                    st (:state (first reqs))]
+                (is (= 1 (count reqs)))
+                (is (= "(ns billing) ;; v1" (get-in st [:target :content])))
+                (is (= "# Domains commit-1" (get-in st [:context :domains])))
+                (is (= {(keyword "docs/domains/billing.md") "# Billing commit-1"}
+                       (get-in st [:context :all-domains])))))
+
+            (testing "--base main reads context docs at HEAD (including unchanged docs/domains.md)"
+              (let [reqs (run-capture {:base "main"})
+                    st (:state (first reqs))]
+                (is (= 1 (count reqs)))
+                (is (= "(ns billing) ;; v2 on branch" (get-in st [:target :content])))
+                (is (= "# Domains commit-1" (get-in st [:context :domains])))
+                (is (= {(keyword "docs/domains/billing.md") "# Billing commit-1"
+                        (keyword "docs/domains/stocking.md") "# Stocking commit-2"}
+                       (get-in st [:context :all-domains])))))
+
+            (testing "--staged reads context docs from Git index, ignoring unstaged edits & untracked docs"
+              (let [reqs (run-capture {:staged? true})
+                    st (:state (first reqs))]
+                (is (= 1 (count reqs)))
+                (is (= "(ns billing) ;; staged-v3" (get-in st [:target :content])))
+                (is (= "# Domains staged-v3" (get-in st [:context :domains])))
+                (is (= {(keyword "docs/domains/billing.md") "# Billing commit-1"
+                        (keyword "docs/domains/stocking.md") "# Stocking commit-2"}
+                       (get-in st [:context :all-domains])))))
+
+            (testing "--working reads context docs from working tree including untracked docs"
+              (let [reqs (run-capture {:working? true})
+                    st (:state (first reqs))]
+                (is (= 1 (count reqs)))
+                (is (= "(ns billing) ;; working-v4" (get-in st [:target :content])))
+                (is (= "# Domains working-v4" (get-in st [:context :domains])))
+                (is (= {(keyword "docs/domains/billing.md") "# Billing commit-1"
+                        (keyword "docs/domains/stocking.md") "# Stocking commit-2"
+                        (keyword "docs/domains/untracked.md") "# Untracked working doc"}
+                       (get-in st [:context :all-domains])))))
+
+            (testing "missing context file at historical commit fails closed with exit code 2"
+              ;; docs/domains/stocking.md did not exist in c1
+              (write-file! repo "solon-missing.edn"
+                           (pr-str
+                            {:contexts {:stocking {:file "docs/domains/stocking.md"}}
+                             :rules [{:id :r
+                                      :files ["src/**/*.clj"]
+                                      :context [:stocking]
+                                      :questions {:ok {:type :noul :ask "Ok?" :fail [:< 0.5]}}}]}))
+              (let [{:keys [exit-code err]}
+                    (capture-cli ["--root" repo
+                                  "--config" (str (fs/path repo "solon-missing.edn"))
+                                  "--commit" c1
+                                  "--dry-run"])]
+                (is (= 2 exit-code))
+                (is (str/includes? err "docs/domains/stocking.md"))))))))))

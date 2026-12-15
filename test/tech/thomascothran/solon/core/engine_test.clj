@@ -297,4 +297,55 @@
         (run-once)
         (is (= 2 (count @calls)))
         (run-once)
-        (is (= 2 (count @calls)) "Second run should hit cache and make zero new model calls")))))
+        (is (= 2 (count @calls)) "Second run should hit cache and make zero new model calls")))
+
+    (testing "external and inline contexts flow into structured :state, cache keys, and budget checks"
+      (let [ctx-cfg (config/resolve-config
+                      {:contexts {:domains {:file "docs/domains.md"}
+                                  :note {:text "Keep domains pure."}}
+                       :rules [{:id :domain-check
+                                :files ["src/app/rules/clean.clj"]
+                                :context [:domains :note]
+                                :questions {:impl {:type :noul
+                                                   :ask "Uses SQL?"
+                                                   :fail [:>= 0.80]}}}]})
+            seen-inputs (atom [])
+            cache-atom (atom {})
+            ai-cfg (mock/make-mock-ai-config
+                     {:responses (fn [{:keys [input]}]
+                                   (swap! seen-inputs conj input)
+                                   {:impl {:type :noul :noul 0.05}})})
+            run-with-doc (fn [doc-text budget-fn]
+                           (engine/run! (cond-> {:config ctx-cfg
+                                                 :root "."
+                                                 :extract-fn (fn [_]
+                                                               {:files [{:path "src/app/rules/clean.clj"
+                                                                         :content "(ns clean)"}]
+                                                                :contexts {{:file "docs/domains.md"} doc-text}})
+                                                 :cache-bthread (engine-cache/make-noop-cache-bthread cache-atom)
+                                                 :ai-config ai-cfg}
+                                          budget-fn (assoc :budget-fn budget-fn))))]
+        (run-with-doc "# Domains v1" nil)
+        (is (= 1 (count @seen-inputs)))
+        (is (= {:target {:path "src/app/rules/clean.clj"
+                         :scope :file
+                         :content "(ns clean)"}
+                :context {:domains "# Domains v1"
+                          :note "Keep domains pure."}}
+               (:state (first @seen-inputs))))
+
+        ;; Identical context hits in-memory cache
+        (run-with-doc "# Domains v1" nil)
+        (is (= 1 (count @seen-inputs)))
+
+        ;; Updated context invalidates in-memory cache
+        (run-with-doc "# Domains v2" nil)
+        (is (= 2 (count @seen-inputs)))
+        (is (= "# Domains v2" (get-in (second @seen-inputs) [:state :context :domains])))
+
+        ;; Oversized context fails closed in budget check without calling model
+        (let [res (run-with-doc (apply str (repeat 400 "x"))
+                                #(decisions/check-budget % {:max-chars 200}))]
+          (is (= :fail (get-in res [:policy-result :verdict])))
+          (is (= 1 (get-in res [:policy-result :counts :errors])))
+          (is (= 2 (count @seen-inputs)) "Budget overflow must not call model"))))))

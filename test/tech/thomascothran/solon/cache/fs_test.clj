@@ -40,9 +40,14 @@
       (let [tweaked-rule (make-rule :warn [:>= 0.65] :fail [:>= 0.90] :message "Updated message")]
         (is (= base-key (cache-fs/cache-key (assoc base-req :rule tweaked-rule))))))
 
-    (testing "changing code content, path, question ask, provider, or model invalidates key"
+    (testing "changing code content, path, context, question ask, provider, or model invalidates key"
       (is (not= base-key (cache-fs/cache-key (assoc base-req :state "(ns a) (def x 1)"))))
       (is (not= base-key (cache-fs/cache-key (assoc base-req :target {:path "src/b.clj" :scope :file}))))
+      (is (not= base-key (cache-fs/cache-key (assoc base-req :context {:domains "# v1"}))))
+      (is (not= (cache-fs/cache-key (assoc base-req :context {:domains "# v1"}))
+                (cache-fs/cache-key (assoc base-req :context {:domains "# v2"}))))
+      (is (= (cache-fs/cache-key (assoc base-req :context {:a "1" :b "2"}))
+             (cache-fs/cache-key (assoc base-req :context {:b "2" :a "1"}))))
       (is (not= base-key (cache-fs/cache-key (assoc base-req :rule (make-rule :ask "Different question?")))))
       (is (not= base-key (cache-fs/cache-key (assoc base-req :provider :typesafe-decisions))))
       (is (not= base-key (cache-fs/cache-key (assoc base-req :model "typesafe/jev-1.15")))))))

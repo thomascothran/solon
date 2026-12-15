@@ -1,6 +1,7 @@
 (ns tech.thomascothran.solon.core.engine.orchestrator
   "Small, linear Pavlov bthreads coordinating a Solon order-bringing run."
   (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]))
 
 (defn- record-unit-outcome
@@ -35,12 +36,13 @@
         state))))
 
 (defn make-fact-extraction-bthread
-  "Request fact extraction for the configured root and ignore patterns."
+  "Request fact extraction for the configured root, ignore patterns, and required context specs."
   [config root]
   (b/scenario
    [{:request #{{:type :solon/extract-facts
                  :root root
-                 :ignore (:ignore config)}}
+                 :ignore (:ignore config)
+                 :context-specs (config/required-context-specs config)}}
      :hot true}]))
 
 (defn make-unit-collector-bthread
@@ -77,7 +79,9 @@
   (b/scenario
    [{:wait-on #{:solon/facts-extracted} :hot true}
     (fn [{:keys [event]}]
-      (let [units (declarative-unit/match-rule-units (:rules config) (:files event))]
+      (let [units (declarative-unit/match-rule-units (:rules config)
+                                                     (:files event)
+                                                     (or (:contexts event) {}))]
         (if (empty? units)
           {:bid {:request #{{:type :solon/units-settled
                              :findings []

@@ -1,5 +1,6 @@
 (ns tech.thomascothran.solon.core.config
-  "Parse, validate, and resolve solon.edn configuration including reusable :catalogs."
+  "Parse, validate, and resolve solon.edn configuration including reusable :catalogs
+   and :contexts."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -15,6 +16,203 @@
 (defn- non-blank-string?
   [x]
   (and (string? x) (not (str/blank? x))))
+
+(defn normalize-rel-path
+  "Normalize a repo-relative path string to POSIX slashes without leading './'."
+  [p]
+  (let [s (-> (str p)
+              str/trim
+              (str/replace "\\" "/"))]
+    (loop [cur s]
+      (cond
+        (str/starts-with? cur "./") (recur (subs cur 2))
+        (str/ends-with? cur "/")    (if (> (count cur) 1)
+                                      (recur (subs cur 0 (dec (count cur))))
+                                      cur)
+        :else cur))))
+
+(defn- safe-relative-path?
+  "Return true when P is a non-blank relative path that cannot escape project root."
+  [p]
+  (and (non-blank-string? p)
+       (not (str/includes? p "\u0000"))
+       (let [s (-> (str/trim p) (str/replace "\\" "/"))]
+         (and (not (str/starts-with? s "/"))
+              (not (re-find #"^[A-Za-z]:" s))
+              (let [norm (normalize-rel-path s)
+                    segs (str/split norm #"/")]
+                (and (not (str/blank? norm))
+                     (not= "." norm)
+                     (not-any? #{".."} segs)))))))
+
+(defn- safe-relative-glob?
+  "Return true when PATTERN is a non-blank relative glob pattern (with optional '!' negation)."
+  [pattern]
+  (and (non-blank-string? pattern)
+       (not (str/includes? pattern "\u0000"))
+       (let [trimmed (str/trim pattern)
+             raw (if (str/starts-with? trimmed "!")
+                   (subs trimmed 1)
+                   trimmed)
+             s (str/replace raw "\\" "/")]
+         (and (not (str/blank? s))
+              (not (str/starts-with? s "/"))
+              (not (re-find #"^[A-Za-z]:" s))
+              (not-any? #{".."} (str/split s #"/"))))))
+
+(def valid-context-spec-keys #{:file :files :text})
+
+(defn- validate-context-spec
+  [spec path-label]
+  (cond
+    (not (map? spec))
+    {:errors [(str path-label " must be a context spec map ({:file ...}, {:files ...}, or {:text ...})")]}
+
+    (empty? spec)
+    {:errors [(str path-label " cannot be an empty context spec map")]}
+
+    :else
+    (let [unknown (remove valid-context-spec-keys (keys spec))
+          source-ks (filterv #(contains? spec %) [:file :files :text])]
+      (cond
+        (seq unknown)
+        {:errors [(str path-label " has unknown keys: " (pr-str (vec unknown)))]}
+
+        (not= 1 (count source-ks))
+        {:errors [(str path-label " must specify exactly one of :file, :files, or :text")]}
+
+        :else
+        (let [k (first source-ks)
+              v (get spec k)]
+          (case k
+            :file
+            (if (safe-relative-path? v)
+              {:spec {:file (normalize-rel-path v)} :errors []}
+              {:errors [(str path-label " :file must be a safe repo-relative path string (got " (pr-str v) ")")]})
+
+            :text
+            (if (non-blank-string? v)
+              {:spec {:text v} :errors []}
+              {:errors [(str path-label " :text must be a non-blank string")]})
+
+            :files
+            (cond
+              (sequential? v)
+              (if (and (seq v) (every? safe-relative-glob? v))
+                {:spec {:files (mapv str/trim v)} :errors []}
+                {:errors [(str path-label " :files vector must be a non-empty sequence of safe relative glob patterns")]})
+
+              (map? v)
+              (if (empty? v)
+                {:errors [(str path-label " :files map must be non-empty")]}
+                (let [errs (reduce-kv
+                             (fn [acc fk fv]
+                               (cond-> acc
+                                 (not (or (keyword? fk) (non-blank-string? fk)))
+                                 (conj (str path-label " :files map key must be a keyword or non-blank string (got " (pr-str fk) ")"))
+
+                                 (not (safe-relative-path? fv))
+                                 (conj (str path-label " :files entry " (pr-str fk) " must be a safe repo-relative path string (got " (pr-str fv) ")"))))
+                             []
+                             v)]
+                  (if (seq errs)
+                    {:errors errs}
+                    {:spec {:files (into {} (map (fn [[fk fv]] [fk (normalize-rel-path fv)]) v))}
+                     :errors []})))
+
+              :else
+              {:errors [(str path-label " :files must be a non-empty vector of glob patterns or map of key -> relative path")]})))))))
+
+(defn- resolve-and-validate-contexts
+  [raw-contexts]
+  (cond
+    (nil? raw-contexts)
+    {:contexts {} :errors []}
+
+    (not (map? raw-contexts))
+    {:contexts {} :errors [":contexts must be a map of context-id -> context spec"]}
+
+    :else
+    (reduce-kv
+      (fn [{:keys [contexts errors]} ctx-id raw-spec]
+        (let [label (str ":contexts " (pr-str ctx-id))]
+          (if-not (keyword? ctx-id)
+            {:contexts contexts
+             :errors (conj errors (str label " key must be a keyword"))}
+            (let [res (validate-context-spec raw-spec label)]
+              {:contexts (if (seq (:errors res))
+                           contexts
+                           (assoc contexts ctx-id (:spec res)))
+               :errors (into errors (:errors res))}))))
+      {:contexts {} :errors []}
+      raw-contexts)))
+
+(defn- resolve-and-validate-rule-context
+  [raw-ctx contexts path-label]
+  (cond
+    (nil? raw-ctx)
+    {:context nil :errors []}
+
+    (sequential? raw-ctx)
+    (cond
+      (empty? raw-ctx)
+      {:context nil :errors [(str path-label " :context vector must be non-empty")]}
+
+      (not= (count raw-ctx) (count (distinct raw-ctx)))
+      {:context nil :errors [(str path-label " :context vector contains duplicate context references")]}
+
+      :else
+      (reduce
+        (fn [{:keys [context errors]} ref]
+          (cond
+            (not (keyword? ref))
+            {:context context
+             :errors (conj errors (str path-label " :context vector entries must be keywords referencing :contexts (got " (pr-str ref) ")"))}
+
+            (not (contains? contexts ref))
+            {:context context
+             :errors (conj errors (str path-label " :context references unknown context " (pr-str ref)))}
+
+            :else
+            {:context (assoc context ref (get contexts ref))
+             :errors errors}))
+        {:context {} :errors []}
+        raw-ctx))
+
+    (map? raw-ctx)
+    (if (empty? raw-ctx)
+      {:context nil :errors [(str path-label " :context map must be non-empty")]}
+      (reduce-kv
+        (fn [{:keys [context errors]} k v]
+          (let [entry-label (str path-label " :context " (pr-str k))]
+            (cond
+              (not (keyword? k))
+              {:context context
+               :errors (conj errors (str entry-label " key must be a keyword"))}
+
+              (keyword? v)
+              (if (contains? contexts v)
+                {:context (assoc context k (get contexts v))
+                 :errors errors}
+                {:context context
+                 :errors (conj errors (str entry-label " references unknown context " (pr-str v)))})
+
+              (map? v)
+              (let [res (validate-context-spec v entry-label)]
+                {:context (if (seq (:errors res))
+                            context
+                            (assoc context k (:spec res)))
+                 :errors (into errors (:errors res))})
+
+              :else
+              {:context context
+               :errors (conj errors (str entry-label " must be a :contexts keyword or inline context spec map"))})))
+        {:context {} :errors []}
+        raw-ctx))
+
+    :else
+    {:context nil
+     :errors [(str path-label " :context must be a non-empty vector of context keywords or a map of key -> context ref/spec")]}))
 
 (defn- valid-comparison-pred?
   [pred]
@@ -234,7 +432,7 @@
                    :errors pred-errs})))))))))
 
 (defn- resolve-and-validate-rule
-  [rule idx catalogs]
+  [rule idx catalogs contexts]
   (let [rule-id (if (map? rule) (:id rule) nil)
         label (str "Rule #" idx (when rule-id (str " (" rule-id ")")))]
     (if-not (map? rule)
@@ -290,17 +488,57 @@
                 gate-errors (if (or (seq q-errors) (seq verdict-errors) has-any-gate?)
                               []
                               [(str label " must define at least one :warn or :fail gate (inline on a question or in :verdict)")])
+                ctx-res (resolve-and-validate-rule-context (:context rule) contexts label)
+                ctx-errors (:errors ctx-res)
+                resolved-ctx (:context ctx-res)
                 all-errors (-> (vec q-errors)
                                (into verdict-errors)
-                               (into gate-errors))]
-            {:rule (assoc rule
-                          :scope scope
-                          :files (vec (:files rule))
-                          :questions resolved-qs)
+                               (into gate-errors)
+                               (into ctx-errors))]
+            {:rule (cond-> (assoc rule
+                                  :scope scope
+                                  :files (vec (:files rule))
+                                  :questions resolved-qs)
+                     (some? resolved-ctx) (assoc :context resolved-ctx)
+                     (nil? resolved-ctx)  (dissoc :context))
              :errors all-errors}))))))
 
+(defn required-context-specs
+  "Return the ordered distinct vector of context specs referenced by rules in RESOLVED-CONFIG."
+  [resolved-config]
+  (->> (:rules resolved-config)
+       (mapcat (fn [rule] (vals (:context rule))))
+       distinct
+       vec))
+
+(defn resolve-rule-context
+  "Resolve a rule's :context map {ctx-key -> context-spec} against RESOLVED-CONTEXTS
+   (a map of {context-spec -> resolved-value}). Inline {:text ...} specs resolve purely.
+   Returns nil when RULE has no :context. Fails closed with {:type :solon/context-error}
+   if any external context spec was not resolved."
+  [rule resolved-contexts]
+  (when-let [ctx-specs (:context rule)]
+    (into {}
+          (map (fn [[k spec]]
+                 (cond
+                   (contains? spec :text)
+                   [k (:text spec)]
+
+                   (contains? resolved-contexts spec)
+                   [k (get resolved-contexts spec)]
+
+                   :else
+                   (throw (ex-info (str "Unresolved external context " (pr-str k)
+                                        " for rule " (pr-str (:id rule)) ": " (pr-str spec))
+                                   {:type :solon/context-error
+                                    :rule-id (:id rule)
+                                    :context-key k
+                                    :spec spec})))))
+          ctx-specs)))
+
 (defn resolve-config
-  "Validate and resolve a Solon config map (expanding :catalogs references and applying defaults).
+  "Validate and resolve a Solon config map (expanding :catalogs and :contexts references
+   and applying defaults).
    Throws ex-info with {:type :solon/invalid-config :errors [...]} when invalid."
   [raw-config]
   (when-not (map? raw-config)
@@ -308,12 +546,17 @@
                     {:type :solon/invalid-config
                      :errors ["Top-level config must be a map"]})))
   (let [catalogs (or (:catalogs raw-config) {})
+        ctx-res (resolve-and-validate-contexts (:contexts raw-config))
+        contexts (:contexts ctx-res)
         ignore (or (:ignore raw-config) default-ignore)
         provider (merge default-provider (:provider raw-config))
         cache-cfg (:cache raw-config)
         top-errors (cond-> []
                      (not (map? catalogs))
                      (conj ":catalogs must be a map of catalog-id -> options map")
+
+                     (seq (:errors ctx-res))
+                     (into (:errors ctx-res))
 
                      (or (not (sequential? ignore))
                          (not (every? non-blank-string? ignore)))
@@ -330,7 +573,7 @@
                      (conj ":cache must be a map (e.g. {:enabled? true :dir \".solon-cache\"})"))
         rule-results (when (sequential? (:rules raw-config))
                        (map-indexed (fn [idx r]
-                                      (resolve-and-validate-rule r idx catalogs))
+                                      (resolve-and-validate-rule r idx catalogs contexts))
                                     (:rules raw-config)))
         resolved-rules (vec (keep :rule rule-results))
         dup-ids (->> resolved-rules
@@ -345,13 +588,12 @@
                        (into (mapcat :errors) rule-results)
                        (into dup-errors))]
     (when (seq all-errors)
-      (throw (ex-info (str "Invalid solon.edn configuration:
-- " (str/join "
-- " all-errors))
+      (throw (ex-info (str "Invalid solon.edn configuration:\n- " (str/join "\n- " all-errors))
                       {:type :solon/invalid-config
                        :errors all-errors})))
     (cond-> {:ignore (vec ignore)
              :catalogs catalogs
+             :contexts contexts
              :provider provider
              :rules resolved-rules}
       (some? cache-cfg) (assoc :cache cache-cfg))))

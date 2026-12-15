@@ -33,7 +33,7 @@
    [{:wait-on #{:solon/cache-lookup}}
     (fn [{:keys [event state]}]
       (let [uid (:unit-id event)
-            cached (get @mem-atom [uid (:state event)])]
+            cached (get @mem-atom [uid (:state event) (:context event)])]
         {:bid {:wait-on #{:solon/cache-lookup}
                :bthreads {[::lookup-resp state]
                           (b/scenario
@@ -53,7 +53,7 @@
   (b/scenario
    [{:wait-on #{:solon/cache-store}}
     (fn [{:keys [event]}]
-      (swap! mem-atom assoc [(:unit-id event) (:state event)] (:answers event))
+      (swap! mem-atom assoc [(:unit-id event) (:state event) (:context event)] (:answers event))
       {:bid {:wait-on #{:solon/cache-store}}
        :next-step :current})]))
 

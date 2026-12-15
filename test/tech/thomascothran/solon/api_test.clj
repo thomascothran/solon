@@ -105,3 +105,95 @@
   (let [res (api/check! {:root example-root :dry-run? true})]
     (is (str/includes? (api/format-report :markdown (:policy-result res))
                        "## Solon Verdict: **PASS**"))))
+
+(deftest api-structured-state-and-context-cache-invalidation-test
+  (let [tmp-proj (fs/create-temp-dir {:prefix "solon-api-ctx-"})
+        tmp-cache (str (fs/create-temp-dir {:prefix "solon-api-ctx-cache-"}))]
+    (try
+      (fs/create-dirs (fs/path tmp-proj "docs/domains"))
+      (fs/create-dirs (fs/path tmp-proj "src/billing"))
+      (spit (str (fs/path tmp-proj "docs/domains.md")) "# Domains v1")
+      (spit (str (fs/path tmp-proj "docs/domains/billing.md")) "# Billing v1")
+      (spit (str (fs/path tmp-proj "docs/domains/stocking.md")) "# Stocking v1")
+      (spit (str (fs/path tmp-proj "src/billing/invoice.clj")) "(ns billing.invoice)")
+      (spit (str (fs/path tmp-proj "solon.edn"))
+            (pr-str
+             {:provider {:type :openrouter :model "typesafe/jev-1.14"}
+              :contexts {:domains {:file "docs/domains.md"}
+                         :all-domains {:files ["docs/domains/*.md"]}}
+              :rules [{:id :billing-ownership
+                       :files ["src/billing/**/*.clj"]
+                       :context [:domains :all-domains]
+                       :questions {:owns {:type :noul :ask "Belongs to billing?" :fail [:< 0.50]}}}
+                      {:id :no-sql
+                       :files ["src/billing/**/*.clj"]
+                       :questions {:sql {:type :noul :ask "Uses SQL?" :fail [:>= 0.80]}}}]}))
+
+      (let [captured (atom [])
+            http-stub (fn [_url {:keys [body]}]
+                        (let [req (json/read-str body)
+                              qs (:questions req)]
+                          (swap! captured conj req)
+                          {:status 200
+                           :body (json/write-str
+                                  {:answers
+                                   (into {}
+                                         (map (fn [[qid _]]
+                                                [qid {:type "noul"
+                                                      :noul (if (= qid :owns) 0.95 0.05)}]))
+                                         qs)})}))]
+        (testing "sends structured :state with :context only on rules that attach it"
+          (let [r1 (api/check! {:root (str tmp-proj)
+                                :provider :openrouter
+                                :cache-dir tmp-cache
+                                :http-post-fn http-stub})
+                by-q (into {} (map (fn [req] [(first (keys (:questions req))) req])) @captured)]
+            (is (= :pass (:verdict r1)))
+            (is (= 2 (count @captured)))
+
+            (is (= {:path "src/billing/invoice.clj"
+                    :scope "file"
+                    :content "(ns billing.invoice)"}
+                   (get-in (get by-q :owns) [:state :target])))
+            (is (= "# Domains v1"
+                   (get-in (get by-q :owns) [:state :context :domains])))
+            (is (= "# Billing v1"
+                   (get (get-in (get by-q :owns) [:state :context :all-domains])
+                        (keyword "docs/domains/billing.md"))))
+            (is (= "# Stocking v1"
+                   (get (get-in (get by-q :owns) [:state :context :all-domains])
+                        (keyword "docs/domains/stocking.md"))))
+            (is (nil? (get-in (get by-q :sql) [:state :context]))
+                "Unrelated rule must not receive :context")))
+
+        (testing "editing a referenced context doc invalidates ONLY rules attaching it"
+          (let [r2 (api/check! {:root (str tmp-proj)
+                                :provider :openrouter
+                                :cache-dir tmp-cache
+                                :http-post-fn http-stub})]
+            (is (= 2 (count @captured)) "Repeat run hits cache for both rules")
+            (is (= 2 (get-in r2 [:policy-result :counts :cached]))))
+
+          (spit (str (fs/path tmp-proj "docs/domains/billing.md")) "# Billing v2 — updated")
+          (let [r3 (api/check! {:root (str tmp-proj)
+                                :provider :openrouter
+                                :cache-dir tmp-cache
+                                :http-post-fn http-stub})]
+            (is (= 3 (count @captured)) "Only :billing-ownership should miss cache")
+            (is (= 1 (get-in r3 [:policy-result :counts :cached])) ":no-sql remains cached")
+            (is (= "# Billing v2 — updated"
+                   (get (get-in (last @captured) [:state :context :all-domains])
+                        (keyword "docs/domains/billing.md"))))))
+
+        (testing "missing context file fails closed even during --dry-run"
+          (fs/delete (fs/path tmp-proj "docs/domains.md"))
+          (let [ex (try
+                     (api/check! {:root (str tmp-proj)
+                                  :dry-run? true})
+                     nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+            (is (some? ex))
+            (is (= :solon/context-error (:type (ex-data ex)))))))
+      (finally
+        (fs/delete-tree tmp-proj)
+        (fs/delete-tree tmp-cache)))))

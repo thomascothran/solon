@@ -117,4 +117,94 @@
                  nil
                  (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+  (testing "contexts validation and resolution (file, glob, keyed map, text, rule vector/map)"
+    (let [resolved (config/resolve-config
+                     {:contexts
+                      {:domains {:file "./docs/domains.md"}
+                       :domain-specs {:files {:billing "docs/domains/billing.md"
+                                              :stocking "./docs/domains/stocking.md"}}
+                       :all-domains {:files ["docs/domains/*.md" "!docs/domains/wip-*.md"]}
+                       :note {:text "Keep domains cleanly separated."}}
+                      :rules
+                      [{:id :r1
+                        :files ["src/domain/billing/**/*.clj"]
+                        :context [:domains :all-domains]
+                        :questions {:q {:type :noul :ask "Belongs here?" :fail [:< 0.5]}}}
+                       {:id :r2
+                        :files ["src/domain/stocking/**/*.clj"]
+                        :context {:domains :domains
+                                  :specs :domain-specs
+                                  :local {:file "docs/stocking-local.md"}
+                                  :inline {:text "Rule-local note"}}
+                        :questions {:q {:type :noul :ask "Belongs here?" :fail [:< 0.5]}}}]})
+          r1 (first (:rules resolved))
+          r2 (second (:rules resolved))]
+      (is (= {:domains {:file "docs/domains.md"}
+              :all-domains {:files ["docs/domains/*.md" "!docs/domains/wip-*.md"]}}
+             (:context r1)))
+      (is (= {:domains {:file "docs/domains.md"}
+              :specs {:files {:billing "docs/domains/billing.md"
+                              :stocking "docs/domains/stocking.md"}}
+              :local {:file "docs/stocking-local.md"}
+              :inline {:text "Rule-local note"}}
+             (:context r2)))
+      (is (= [{:file "docs/domains.md"}
+              {:files ["docs/domains/*.md" "!docs/domains/wip-*.md"]}
+              {:files {:billing "docs/domains/billing.md"
+                       :stocking "docs/domains/stocking.md"}}
+              {:file "docs/stocking-local.md"}
+              {:text "Rule-local note"}]
+             (config/required-context-specs resolved))
+          "required-context-specs deduplicates shared specs across rules")
+      (is (= {:inline "Rule-local note"
+              :domains "# Domains"
+              :specs {:billing "# B" :stocking "# S"}
+              :local "# Local"}
+             (config/resolve-rule-context
+               r2
+               {{:file "docs/domains.md"} "# Domains"
+                {:files {:billing "docs/domains/billing.md"
+                         :stocking "docs/domains/stocking.md"}} {:billing "# B" :stocking "# S"}
+                {:file "docs/stocking-local.md"} "# Local"})))
+      (let [ex (try
+                 (config/resolve-rule-context r1 {})
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :solon/context-error (:type (ex-data ex)))))))
+
+  (testing "invalid :contexts and rule :context declarations fail closed with :solon/invalid-config"
+    (doseq [bad-cfg [{:contexts "not-a-map"
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:file "../secret.md"}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:file "/etc/passwd"}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:files ["docs/../../secret/*.md"]}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:file "docs/a.md" :text "both"}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:unknown "x"}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:files []}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:files {}}}
+                      :rules [{:id :r :files ["a.clj"] :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"] :context [:missing]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:contexts {:d {:text "ok"}}
+                      :rules [{:id :r :files ["a.clj"] :context [:d :d]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"] :context []
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"] :context {}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"] :context {:a :missing}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))

@@ -32,9 +32,14 @@
          (<= (abs (- total 1.0)) 0.02))))
 
 (defn format-state
-  "Format target metadata + source content into the decision-model state string."
-  [{:keys [target state]}]
-  (str "File: " (:path target) "\n\n" state))
+  "Format target metadata, source content, and optional resolved rule :context
+   into the structured decision-model :state map."
+  [{:keys [target state context]}]
+  (cond-> {:target {:path (:path target)
+                    :scope (or (:scope target) :file)
+                    :content state}}
+    (seq context)
+    (assoc :context context)))
 
 (defn normalize-question
   "Convert a Solon question map (:type, :ask, :options/:levels) into a pavlov-ai
@@ -84,13 +89,13 @@
 
 (defn build-input
   "Build the pavlov-ai Decisions :input map {:state ... :questions ...} for a unit."
-  [{:keys [rule target state]}]
+  [{:keys [rule target state context]}]
   (let [questions (:questions rule)]
     (when (or (not (map? questions)) (empty? questions) (> (count questions) 256))
       (throw (ex-info "Decision API requires 1-256 questions per call"
                       {:type :solon/invalid-request
                        :question-count (count questions)})))
-    {:state (format-state {:target target :state state})
+    {:state (format-state {:target target :state state :context context})
      :questions (into {} (map (fn [[k q]] [k (normalize-question q)]) questions))}))
 
 (defn- utf8-byte-length
@@ -99,14 +104,16 @@
      :cljs (.-length s)))
 
 (defn check-budget
-  "Pre-flight fail-closed context budget check for {:rule :target :state}.
-   Checks :max-chars (if configured) and serialized UTF-8 :max-bytes (default 512000).
-   Never truncates input."
+  "Pre-flight fail-closed context budget check for {:rule :target :state :context}.
+   Checks :max-chars (against serialized structured :state, if configured) and
+   serialized UTF-8 :max-bytes (default 512000). Never truncates input."
   ([request] (check-budget request {}))
-  ([{:keys [state] :as request} {:keys [model max-bytes max-chars]
-                                 :or {model "typesafe/jev-1.14"
-                                      max-bytes default-max-bytes}}]
-   (let [char-len (count (str state))]
+  ([request {:keys [model max-bytes max-chars]
+             :or {model "typesafe/jev-1.14"
+                  max-bytes default-max-bytes}}]
+   (let [input (build-input request)
+         state-json (json/write-str (:state input))
+         char-len (count state-json)]
      (if (and max-chars (> char-len max-chars))
        {:ok? false
         :error {:type :solon/context-budget-exceeded
@@ -115,8 +122,7 @@
                 :message (str "Input exceeds context budget ("
                               char-len " > " max-chars
                               " chars); failing closed without truncation.")}}
-       (let [input (build-input request)
-             body-json (json/write-str {:model model
+       (let [body-json (json/write-str {:model model
                                         :state (:state input)
                                         :questions (:questions input)})
              byte-len (utf8-byte-length body-json)]
@@ -129,6 +135,7 @@
                                   byte-len " > " max-bytes
                                   " bytes); failing closed without truncation.")}}
            {:ok? true
+            :char-len char-len
             :byte-len byte-len
             :max-bytes max-bytes}))))))
 

@@ -8,7 +8,9 @@
    ranges so Solon never silently falls back to a full scan or an empty pass."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
-            [tech.thomascothran.solon.core.selector :as selector])
+            [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.selector :as selector]
+            [tech.thomascothran.solon.host.fs :as host-fs])
   (:import [java.io ByteArrayOutputStream File IOException InputStream]
            [java.nio.charset StandardCharsets]))
 
@@ -417,13 +419,126 @@
        :target-sha nil
        :git-scope scope})))
 
+(defn- root-rel->repo-rel
+  [root-prefix root-rel]
+  (let [norm (config/normalize-rel-path root-rel)]
+    (if (empty? root-prefix)
+      norm
+      (str root-prefix "/" norm))))
+
+(defn- read-context-file-from-source
+  [{:keys [root-path repo-root root-prefix source target-sha]} rel-path]
+  (let [norm (config/normalize-rel-path rel-path)]
+    (case source
+      :working-tree
+      (host-fs/read-safe-file root-path norm)
+
+      :git-object
+      (let [repo-rel (root-rel->repo-rel root-prefix norm)
+            content (read-git-blob repo-root (str target-sha ":" repo-rel) {:optional? true})]
+        (when (nil? content)
+          (throw (ex-info (str "Context file not found at Git commit " target-sha ": " norm)
+                          {:type :solon/context-error
+                           :path norm
+                           :source :git-object
+                           :ref target-sha})))
+        content)
+
+      :index
+      (let [repo-rel (root-rel->repo-rel root-prefix norm)
+            content (read-git-blob repo-root (str ":" repo-rel) {:optional? true})]
+        (when (nil? content)
+          (throw (ex-info (str "Context file not found in Git index: " norm)
+                          {:type :solon/context-error
+                           :path norm
+                           :source :index})))
+        content))))
+
+(defn- list-source-files
+  [{:keys [root-path repo-root root-prefix ignore source target-sha repo-gitignore root-ignores]}]
+  (case source
+    :working-tree
+    (host-fs/discover-files {:root root-path :ignore ignore})
+
+    :git-object
+    (let [out (run-git! repo-root
+                        ["-c" "core.quotepath=false"
+                         "ls-tree" "-r" "--name-only" "-z" target-sha]
+                        (str "Failed to list files at Git commit " target-sha))]
+      (->> (parse-nul-paths out)
+           (keep (fn [repo-rel]
+                   (when-let [root-rel (repo-rel->root-rel root-prefix repo-rel)]
+                     (when (and (not (and repo-gitignore
+                                          (selector/matches-compiled? repo-gitignore repo-rel)))
+                                (not (selector/matches-compiled? root-ignores root-rel)))
+                       root-rel))))
+           sort
+           vec))
+
+    :index
+    (let [out (run-git! repo-root
+                        ["-c" "core.quotepath=false"
+                         "ls-files" "-z"]
+                        "Failed to list files in Git index")]
+      (->> (parse-nul-paths out)
+           (keep (fn [repo-rel]
+                   (when-let [root-rel (repo-rel->root-rel root-prefix repo-rel)]
+                     (when (and (not (and repo-gitignore
+                                          (selector/matches-compiled? repo-gitignore repo-rel)))
+                                (not (selector/matches-compiled? root-ignores root-rel)))
+                       root-rel))))
+           sort
+           vec))))
+
+(defn- resolve-git-contexts
+  [source-ctx context-specs]
+  (if (empty? context-specs)
+    {}
+    (let [files-delay (delay (list-source-files source-ctx))]
+      (into {}
+            (map (fn [spec]
+                   [spec
+                    (cond
+                      (contains? spec :text)
+                      (:text spec)
+
+                      (contains? spec :file)
+                      (read-context-file-from-source source-ctx (:file spec))
+
+                      (map? (:files spec))
+                      (into (sorted-map-by (fn [a b] (compare (pr-str a) (pr-str b))))
+                            (map (fn [[k p]]
+                                   [k (read-context-file-from-source source-ctx p)]))
+                            (:files spec))
+
+                      (sequential? (:files spec))
+                      (let [matched (selector/select-files (:files spec) @files-delay)]
+                        (when (empty? matched)
+                          (throw (ex-info (str "Context file patterns matched no files ("
+                                               (name (:source source-ctx)) "): "
+                                               (pr-str (:files spec)))
+                                          {:type :solon/context-error
+                                           :patterns (:files spec)
+                                           :source (:source source-ctx)})))
+                        (into (sorted-map)
+                              (map (fn [rel]
+                                     [rel (read-context-file-from-source source-ctx rel)]))
+                              matched))
+
+                      :else
+                      (throw (ex-info (str "Unsupported context spec: " (pr-str spec))
+                                      {:type :solon/context-error
+                                       :spec spec})))]))
+            context-specs))))
+
 (defn extract-git-file-facts
   "Resolve affected non-deleted files for a validated Git scope, filter them by
-   --root, .gitignore, and solon.edn :ignore, and read their contents from the
-   target Git object, Git index, or working tree.
+   --root, .gitignore, and solon.edn :ignore, and read their contents (plus any
+   declared :context-specs) from the target Git object, Git index, or working tree.
 
-   Returns {:git-scope <metadata-map> :files [{:path root-rel :content string} ...]}."
-  [{:keys [root ignore scope]}]
+   Returns {:git-scope <metadata-map> :files [{:path root-rel :content string} ...]
+            :contexts {spec -> resolved-value}}."
+  [{:keys [root ignore scope context-specs]}]
   (let [root-path (fs/canonicalize root)
         repo-root (resolve-repo-root root-path)
         root-prefix (compute-root-prefix repo-root root-path)
@@ -468,6 +583,16 @@
                              :index
                              {:path root-rel
                               :content (read-git-blob repo-root (str ":" repo-rel) {})})))
-                   vec)]
+                   vec)
+        contexts (resolve-git-contexts {:root-path root-path
+                                        :repo-root repo-root
+                                        :root-prefix root-prefix
+                                        :ignore ignore
+                                        :source source
+                                        :target-sha target-sha
+                                        :repo-gitignore repo-gitignore
+                                        :root-ignores root-ignores}
+                                       context-specs)]
     {:git-scope (assoc git-scope :affected-files (count files))
-     :files files}))
+     :files files
+     :contexts contexts}))

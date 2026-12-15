@@ -169,7 +169,58 @@ Solon distinguishes between **what is being reviewed** and **extra background co
 
 ### Reusable Catalogs
 
-Shared option maps (such as top-level domain or vertical-slice catalogs) should be definable once in `solon.edn` and referenced by name from `:choice` questions (e.g., referencing a shared `:domains` catalog instead of repeating option descriptions across every placement rule).
+Shared option maps (such as top-level domain or vertical-slice catalogs) are definable once in `solon.edn` and referenced by name from `:choice` questions (e.g., referencing a shared `:domains` catalog instead of repeating option descriptions across every placement rule).
+
+### Structured State & External Contexts (`:contexts` / Rule `:context`)
+
+Decision models always receive a structured JSON `:state` object (`{:target {:path ... :scope ... :content ...}}`), optionally enriched with `:context` when a rule attaches background documents.
+
+- Top-level `:contexts` declares reusable named context specs using plain EDN maps:
+  - Single file: `{:file "docs/domains.md"}` → file contents string
+  - Globbed files: `{:files ["docs/domains/*.md" "!docs/domains/wip-*.md"]}` → sorted map keyed by repo-relative path
+  - Keyed files: `{:files {:billing "docs/domains/billing.md" :stocking "docs/domains/stocking.md"}}` → keyed map of contents
+  - Inline text: `{:text "..."}` → literal string
+- Rules opt in via `:context`—either a vector of `:contexts` keys (`[:domains :all-domains]`) or a map aliasing named contexts and/or inline specs (`{:domains :domains :local {:file "docs/local.md"}}`).
+- Context declarations stay pure data in `core/config.cljc`; host adapters (`host/fs.clj`, `host/git.clj`) resolve referenced files lazily from the **same content source** as target code (working tree, Git commit ref, or Git staged index) and fail closed (exit `2`) on missing files, empty glob matches, or path traversal outside `--root`.
+
+```lsc
+lsc-alpha universal
+  title External context resolution for decision models
+  accDescr: Whenever a caller runs Solon with external context declarations, pure config resolution validates context references without I/O, the host adapter loads target and context files from the same filesystem or Git scope, missing context fails closed, and the engine attaches only each rule's resolved context into structured state before cache lookup, budget check, and model evaluation.
+
+  actor caller as "Caller (CLI / API)"
+  participant config as "Core Config (.cljc)"
+  participant host as "Host Adapter (FS / Git)"
+  participant engine as "Pavlov Engine"
+  participant cache as "Eval Cache"
+  participant model as "Decision Model"
+
+  var host.context_ok: bool
+  var engine.cache_hit: bool
+  var engine.budget_ok: bool
+
+  activation on caller ->> config: resolve_config(raw_edn)
+
+  config ->> host: extract(root, git_scope, context_specs)
+
+  if host: context_ok
+    host ->> engine: facts_and_contexts(target_files, resolved_contexts)
+    engine ->> cache: lookup(structured_state_hash, rule_id, model_id)
+    cache ->> engine: cache_result
+
+    if engine: not cache_hit
+      if engine: budget_ok
+        engine ->> model: evaluate(structured_state, typed_questions)
+        model ->> engine: calibrated_probabilities
+        cold engine ->> cache: store(structured_state_hash, calibrated_probabilities)
+      end
+    end
+
+    engine ->> caller: report(verdicts, exit_status)
+  else
+    host ->> caller: context_error(exit_2)
+  end
+```
 
 ---
 

@@ -203,15 +203,22 @@
                       (map? config) (config/resolve-config config)
                       (string? config) (load-config config)
                       :else (load-config {:root root}))
+           context-specs (config/required-context-specs resolved)
            git-extracted (when git-scope-spec
                            (host-git/extract-git-file-facts {:root root
                                                              :ignore (:ignore resolved)
-                                                             :scope git-scope-spec}))
+                                                             :scope git-scope-spec
+                                                             :context-specs context-specs}))
+           fs-extracted (when (and (nil? extract-fn) (nil? git-scope-spec))
+                          (host-fs/extract-facts {:root root
+                                                  :ignore (:ignore resolved)
+                                                  :context-specs context-specs}))
            eff-git-scope (:git-scope git-extracted)
            eff-extract-fn (cond
                             extract-fn extract-fn
-                            git-extracted (constantly (:files git-extracted))
-                            :else host-fs/extract-file-facts)
+                            git-extracted (constantly {:files (:files git-extracted)
+                                                       :contexts (:contexts git-extracted)})
+                            :else (constantly fs-extracted))
            setup (when-not (or ai-config ai-handler)
                    (build-ai-setup resolved opts))
            eff-ai-config (or ai-config (:ai-config setup))
