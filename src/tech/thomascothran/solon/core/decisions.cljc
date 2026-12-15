@@ -33,15 +33,31 @@
 
 (defn format-state
   "Format target metadata, source content, and optional resolved rule :context
-   into the structured decision-model :state map. When TARGET is nil (ad-hoc
-   decision calls), passes STATE directly and attaches non-empty CONTEXT."
+   into the structured decision-model :state map. Intentionally omits volatile
+   :location line/column fields so shifting a symbol inside a file preserves
+   SHA-256 disk cache hits while findings still report exact file:line:col.
+   When TARGET is nil (ad-hoc decision calls), passes STATE directly and attaches
+   non-empty CONTEXT."
   [{:keys [target state context]}]
   (if target
-    (cond-> {:target {:path (:path target)
-                      :scope (or (:scope target) :file)
-                      :content state}}
-      (seq context)
-      (assoc :context context))
+    (let [formatted-target
+          (cond-> {:path (:path target)
+                   :scope (or (:scope target) :file)
+                   :content state}
+            (some? (:symbol target))
+            (assoc :symbol (:symbol target))
+
+            (some? (:kind target))
+            (assoc :kind (:kind target))
+
+            (seq (:arglists target))
+            (assoc :arglists (vec (:arglists target)))
+
+            (contains? target :missing-docstring?)
+            (assoc :missing-docstring? (boolean (:missing-docstring? target))))]
+      (cond-> {:target formatted-target}
+        (seq context)
+        (assoc :context context)))
     (if (seq context)
       (if (map? state)
         (assoc state :context context)

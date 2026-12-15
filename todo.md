@@ -33,10 +33,10 @@ Remaining planned work beyond the shipped file-scoped engine (declarative `solon
 
 ## Milestone 4 — Clojure Extractor, Fact Model & Symbol-Level Scopes
 
-- [ ] Implement `core/facts.cljc` — normalized codebase fact schema and extractor capability declarations
-- [ ] Implement `extractor/clojure.clj` using `clj-kondo` (namespace/require graph, var defs/usages, call graph, line/column locations) + `edamame`/`rewrite-clj` (exact AST & source slices)
-- [ ] Support finer target scopes: `:public-fn`, `:fn`, and `:docstring`, surfacing exact `file:line:col` locations in findings and reports
-- [ ] **Verify:** Fixture tests covering docstrings, `:choice` vertical-slice placement, private vs. public vars, multi-arity functions, macros, and exact file/line/column locations
+- [x] Implement `core/facts.cljc` — normalized codebase fact schema and extractor capability declarations
+- [x] Implement `extractor/clojure.clj` using `clj-kondo` (namespace/require graph, var defs/usages, call graph, line/column locations) + `edamame` (exact AST & source slices, docstring locations, `(def f (fn ...))` detection)
+- [x] Support finer target scopes: `:public-fn`, `:fn`, and `:docstring`, surfacing exact `file:line:col` locations in findings and reports while omitting volatile line/col from cache keys
+- [x] **Verify:** Unit, Pavlov model-checking, cache-stability, extractor, and end-to-end fixture tests covering docstrings (present + missing), `:choice` vertical-slice placement, private vs. public vars, multi-arity functions, macros (`defmacro`, `defmulti`, custom `:lint-as`), `.cljc` reader conditionals, Git-scoped symbol evaluation, fail-closed parse errors, and exact `file:line:col` locations
 
 ---
 

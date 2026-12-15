@@ -82,13 +82,17 @@
 
 (defn- lookup-response
   [responses {:keys [rule-id target] :as ctx}]
-  (let [path (:path target)]
+  (let [path (:path target)
+        sym (:symbol target)]
     (cond
       (fn? responses)
       (responses ctx)
 
       (map? responses)
-      (or (get responses [rule-id path])
+      (or (when sym (get responses [rule-id path sym]))
+          (when sym (get responses [rule-id sym]))
+          (when sym (get responses sym))
+          (get responses [rule-id path])
           (get responses path)
           (get responses rule-id)
           (get responses :default))
@@ -97,13 +101,18 @@
 
 (defn- should-fail?
   [fail-on {:keys [rule-id target] :as ctx}]
-  (and fail-on
-       (or (true? fail-on)
-           (and (set? fail-on)
-                (or (contains? fail-on [rule-id (:path target)])
-                    (contains? fail-on (:path target))
-                    (contains? fail-on rule-id)))
-           (and (fn? fail-on) (fail-on ctx)))))
+  (let [path (:path target)
+        sym (:symbol target)]
+    (and fail-on
+         (or (true? fail-on)
+             (and (set? fail-on)
+                  (or (and sym (contains? fail-on [rule-id path sym]))
+                      (and sym (contains? fail-on [rule-id sym]))
+                      (and sym (contains? fail-on sym))
+                      (contains? fail-on [rule-id path])
+                      (contains? fail-on path)
+                      (contains? fail-on rule-id)))
+             (and (fn? fail-on) (fail-on ctx))))))
 
 (defmethod ai-provider/call! :solon/mock
   [_provider {:keys [input responses fail-on calls-atom]
@@ -132,9 +141,10 @@
   "Build a pavlov-ai config map targeting the :solon/mock provider.
    Options:
    - :model      model id string (default \"mock/decision-model\")
-   - :responses  map keyed by [rule-id path], path, rule-id, or :default -> {q-id answer},
+   - :responses  map keyed by [rule-id path symbol], [rule-id symbol], symbol,
+                 [rule-id path], path, rule-id, or :default -> {q-id answer},
                  or a function (fn [{:keys [rule-id target input]}] -> {q-id answer})
-   - :fail-on    true, set of [rule-id path] / path / rule-id, or predicate fn
+   - :fail-on    true, set of target/symbol/path/rule-id keys, or predicate fn
    - :calls-atom optional atom recording every model call"
   ([] (make-mock-ai-config {}))
   ([{:keys [model responses fail-on calls-atom]}]

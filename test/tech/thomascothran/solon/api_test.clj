@@ -319,3 +319,214 @@
                (catch clojure.lang.ExceptionInfo e e))]
       (is (some? ex))
       (is (= :solon/context-budget-exceeded (:type (ex-data ex)))))))
+
+(defn- git-cmd!
+  [dir & args]
+  (let [pb (doto (ProcessBuilder. ^java.util.List (into ["git"] args))
+             (.directory (java.io.File. (str dir)))
+             (.redirectErrorStream true))
+        proc (.start pb)
+        out (slurp (.getInputStream proc))
+        exit (.waitFor proc)]
+    (when-not (zero? exit)
+      (throw (ex-info (str "git failed: " out) {:args args :exit exit})))
+    out))
+
+(deftest symbol-scopes-end-to-end-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-m4-e2e-"})]
+    (try
+      (fs/create-dirs (fs/path tmp "src" "domain" "ledger"))
+      (fs/create-dirs (fs/path tmp ".clj-kondo"))
+      (spit (str (fs/path tmp ".clj-kondo" "config.edn"))
+            (pr-str {:lint-as {'app.macros/defservice 'clojure.core/defn}}))
+      (spit (str (fs/path tmp "src" "domain" "ledger" "core.clj"))
+            (str "(ns domain.ledger.core\n"
+                 "  \"Ledger posting operations.\"\n"
+                 "  (:require [app.macros :refer [defservice]]))\n\n"
+                 "(defn post-entry\n"
+                 "  \"Posts a balanced entry.\"\n"
+                 "  ([ledger entry] (post-entry ledger entry {}))\n"
+                 "  ([ledger entry opts] (conj ledger [entry opts])))\n\n"
+                 "(defn send-billing-invoice\n"
+                 "  [invoice]\n"
+                 "  invoice)\n\n"
+                 "(defn- private-helper\n"
+                 "  [x]\n"
+                 "  x)\n\n"
+                 "(defmacro with-audit\n"
+                 "  \"Wrap ledger operation with audit metadata.\"\n"
+                 "  [body]\n"
+                 "  body)\n\n"
+                 "(def compute-balance\n"
+                 "  \"Compute running balance.\"\n"
+                 "  (fn [entries] (count entries)))\n\n"
+                 "(defservice record-transfer\n"
+                 "  \"Record an inter-account transfer.\"\n"
+                 "  [ctx req]\n"
+                 "  [ctx req])\n\n"
+                 "(def max-batch 50)\n"))
+
+      (testing ":docstring evaluates ns + public callables (including missing docstrings) with exact file:line:col locations"
+        (let [cfg {:version 1
+                   :rules [{:id :docstrings
+                            :scope :docstring
+                            :files ["src/**/*.clj"]
+                            :questions {:helpful
+                                        {:type :score
+                                         :ask "Does this docstring clearly explain purpose and contract?"
+                                         :levels ["Missing/useless" "Vague" "Adequate" "Clear" "Excellent"]
+                                         :fail [:< 3.0]
+                                         :message "Public symbol needs a clear docstring."}}}]}
+              seen (atom [])
+              res (api/check!
+                   {:root (str tmp)
+                    :config cfg
+                    :provider :mock
+                    :mock-responses
+                    (fn [{:keys [target input]}]
+                      (swap! seen conj {:target target :state (:state input)})
+                      {:helpful {:score (if (:missing-docstring? target) 1.0 4.5)
+                                 :confidence 0.95}})})
+              symbols (mapv #(get-in % [:target :symbol]) @seen)
+              findings (get-in res [:policy-result :findings])]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= #{"domain.ledger.core"
+                   "domain.ledger.core/post-entry"
+                   "domain.ledger.core/send-billing-invoice"
+                   "domain.ledger.core/with-audit"
+                   "domain.ledger.core/compute-balance"
+                   "domain.ledger.core/record-transfer"}
+                 (set symbols))
+              "Should include ns, defn, defmacro, def-fn, and custom lint-as defn, excluding defn- and plain def")
+          (is (= 6 (count symbols)))
+          (is (= ["domain.ledger.core"
+                  "domain.ledger.core/post-entry"
+                  "domain.ledger.core/send-billing-invoice"
+                  "domain.ledger.core/with-audit"
+                  "domain.ledger.core/compute-balance"
+                  "domain.ledger.core/record-transfer"]
+                 (mapv #(get-in % [:target :symbol])
+                       (:evaluated-units (edn/read-string (api/format-report :edn (:policy-result res))))))
+              "Report data should sort evaluated units deterministically by line/col")
+          (is (= 1 (count findings)))
+          (is (= "domain.ledger.core/send-billing-invoice" (get-in findings [0 :target :symbol])))
+          (is (true? (get-in findings [0 :target :missing-docstring?])))
+          (is (= {:line 10 :col 1 :end-line 12 :end-col 11}
+                 (get-in findings [0 :target :location])))
+          (is (str/includes? (:report res)
+                             "[FAIL] src/domain/ledger/core.clj:10:1 (domain.ledger.core/send-billing-invoice)"))))
+
+      (testing ":public-fn :choice vertical-slice placement flags misplaced public function with exact file:line:col"
+        (let [cfg {:version 1
+                   :catalogs {:domains {:ledger "Ledger entries and balances"
+                                        :billing "Invoicing and payment collection"}}
+                   :rules [{:id :ledger-slice-placement
+                            :scope :public-fn
+                            :files ["src/domain/ledger/**/*.clj"]
+                            :questions {:domain
+                                        {:type :choice
+                                         :ask "Which business domain does this function belong to?"
+                                         :options :domains
+                                         :fail {:not :ledger :confidence [:>= 0.80]}
+                                         :message "Public function belongs in another vertical slice."}}}]}
+              res (api/check!
+                   {:root (str tmp)
+                    :config cfg
+                    :provider :mock
+                    :format :markdown
+                    :mock-responses
+                    {"domain.ledger.core/send-billing-invoice"
+                     {:domain {:choice :billing :confidence 0.94}}
+                     :default
+                     {:domain {:choice :ledger :confidence 0.96}}}})
+              findings (get-in res [:policy-result :findings])]
+          (is (= :fail (:verdict res)))
+          (is (= 5 (get-in res [:policy-result :counts :evaluated]))
+              "5 public callables evaluated; private-helper and max-batch excluded")
+          (is (= 1 (count findings)))
+          (is (= "domain.ledger.core/send-billing-invoice"
+                 (get-in findings [0 :target :symbol])))
+          (is (str/includes? (:report res)
+                             "`src/domain/ledger/core.clj:10:1` (`domain.ledger.core/send-billing-invoice`)"))))
+
+      (testing ":fn includes private functions as well as public callables"
+        (let [cfg {:version 1
+                   :rules [{:id :all-fns
+                            :scope :fn
+                            :files ["src/domain/ledger/**/*.clj"]
+                            :questions {:impure? {:type :noul :ask "Is it impure?" :fail [:>= 0.8]}}}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :provider :mock
+                               :mock-responses {:default {:impure? {:noul 0.05}}}})]
+          (is (= :pass (:verdict res)))
+          (is (= 6 (get-in res [:policy-result :counts :evaluated])))
+          (is (some #(= "domain.ledger.core/private-helper" (get-in % [:target :symbol]))
+                    (get-in res [:policy-result :evaluated-units])))))
+
+      (testing "pure :file config never invokes clj-kondo"
+        (let [cfg {:version 1
+                   :rules [{:id :file-only
+                            :scope :file
+                            :files ["src/**/*.clj"]
+                            :questions {:ok? {:type :noul :ask "Bad?" :fail [:>= 0.9]}}}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :provider :mock
+                               :kondo-runner (fn [_]
+                                               (throw (ex-info "clj-kondo must not run for :file rules" {})))
+                               :mock-responses {:default {:ok? {:noul 0.05}}}})]
+          (is (= :pass (:verdict res)))
+          (is (= 1 (get-in res [:policy-result :counts :evaluated])))))
+
+      (testing "syntax error in a sibling Clojure file fails closed without aborting valid files"
+        (spit (str (fs/path tmp "src" "domain" "ledger" "broken.clj"))
+              "(ns domain.ledger.broken)\n(defn broken [x\n")
+        (let [cfg {:version 1
+                   :rules [{:id :pub-check
+                            :scope :public-fn
+                            :files ["src/domain/ledger/**/*.clj"]
+                            :questions {:bad? {:type :noul :ask "Bad?" :fail [:>= 0.9]}}}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :provider :mock
+                               :mock-responses {:default {:bad? {:noul 0.05}}}})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= 5 (get-in res [:policy-result :counts :evaluated])))
+          (is (= 1 (get-in res [:policy-result :counts :errors])))
+          (is (= :solon/parse-error (get-in res [:policy-result :errors 0 :type])))
+          (is (= "src/domain/ledger/broken.clj" (get-in res [:policy-result :errors 0 :target :path])))
+          (is (str/includes? (:report res) "[ERROR] src/domain/ledger/broken.clj:")))
+        (fs/delete (fs/path tmp "src" "domain" "ledger" "broken.clj")))
+
+      (testing "Git-scoped (--commit) symbol evaluation reads blobs from Git history and reports exact file:line:col"
+        (git-cmd! tmp "init" "-b" "main")
+        (git-cmd! tmp "config" "user.name" "Solon Test")
+        (git-cmd! tmp "config" "user.email" "solon@example.com")
+        (git-cmd! tmp "add" ".")
+        (git-cmd! tmp "commit" "-m" "Initial ledger commit")
+        ;; Overwrite working tree file so we prove --commit reads from Git blob, not disk!
+        (spit (str (fs/path tmp "src" "domain" "ledger" "core.clj"))
+              "(ns domain.ledger.core)\n(defn only-in-working-tree [x] x)\n")
+        (let [cfg {:version 1
+                   :rules [{:id :pub-git
+                            :scope :public-fn
+                            :files ["src/**/*.clj"]
+                            :questions {:bad? {:type :noul :ask "Bad?" :fail [:>= 0.8] :message "Flagged."}}}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :commit "HEAD"
+                               :provider :mock
+                               :mock-responses {"domain.ledger.core/post-entry" {:bad? {:noul 0.92}}
+                                                :default {:bad? {:noul 0.05}}}})]
+          (is (= :fail (:verdict res)))
+          (is (= :commit (get-in res [:git-scope :mode])))
+          (is (= 5 (get-in res [:policy-result :counts :evaluated])))
+          (is (= "domain.ledger.core/post-entry"
+                 (get-in res [:policy-result :findings 0 :target :symbol])))
+          (is (= 5 (get-in res [:policy-result :findings 0 :target :location :line])))))
+      (finally
+        (fs/delete-tree tmp)))))
+

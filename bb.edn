@@ -13,6 +13,7 @@
                    [tech.thomascothran.solon.core.predicates-test]
                    [tech.thomascothran.solon.core.policy-test]
                    [tech.thomascothran.solon.core.decisions-test]
+                   [tech.thomascothran.solon.core.facts-test]
                    [tech.thomascothran.solon.core.engine-test]
                    [tech.thomascothran.solon.core.engine.declarative-unit-test]
                    [tech.thomascothran.solon.core.engine.adapters-test]
@@ -20,6 +21,7 @@
                    [tech.thomascothran.solon.cache.fs-test]
                    [tech.thomascothran.solon.host.fs-test]
                    [tech.thomascothran.solon.host.git-test]
+                   [tech.thomascothran.solon.extractor.clojure-test]
                    [tech.thomascothran.solon.api-test]
                    [tech.thomascothran.solon.cli-test])
         :task (let [res (t/run-tests 'tech.thomascothran.solon.core.config-test
@@ -27,6 +29,7 @@
                                      'tech.thomascothran.solon.core.predicates-test
                                      'tech.thomascothran.solon.core.policy-test
                                      'tech.thomascothran.solon.core.decisions-test
+                                     'tech.thomascothran.solon.core.facts-test
                                      'tech.thomascothran.solon.core.engine-test
                                      'tech.thomascothran.solon.core.engine.declarative-unit-test
                                      'tech.thomascothran.solon.core.engine.adapters-test
@@ -34,6 +37,7 @@
                                      'tech.thomascothran.solon.cache.fs-test
                                      'tech.thomascothran.solon.host.fs-test
                                      'tech.thomascothran.solon.host.git-test
+                                     'tech.thomascothran.solon.extractor.clojure-test
                                      'tech.thomascothran.solon.api-test
                                      'tech.thomascothran.solon.cli-test)]
                 (when (pos? (+ (:fail res) (:error res)))

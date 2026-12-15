@@ -132,3 +132,44 @@
               (is (= 6 (count @calls)))))))
       (finally
         (fs/delete-tree tmp-dir)))))
+
+(deftest symbol-target-line-shift-cache-stability-test
+  (testing "shifting a symbol's line/col does not invalidate its SHA-256 cache key"
+    (let [rule {:id :purity
+                :scope :public-fn
+                :questions {:impure? {:type :noul :ask "Is this impure?"}}}
+          k1 (cache-fs/cache-key
+              {:rule rule
+               :target {:path "src/app/ledger.clj"
+                        :scope :public-fn
+                        :symbol "app.ledger/post-entry"
+                        :kind :defn
+                        :arglists ["[ledger entry]"]
+                        :location {:line 6 :col 1 :end-line 9 :end-col 15}}
+               :state "(defn post-entry [ledger entry] entry)"
+               :provider :solon/mock
+               :model "mock/v1"})
+          k2 (cache-fs/cache-key
+              {:rule rule
+               :target {:path "src/app/ledger.clj"
+                        :scope :public-fn
+                        :symbol "app.ledger/post-entry"
+                        :kind :defn
+                        :arglists ["[ledger entry]"]
+                        :location {:line 42 :col 1 :end-line 45 :end-col 15}}
+               :state "(defn post-entry [ledger entry] entry)"
+               :provider :solon/mock
+               :model "mock/v1"})
+          k3 (cache-fs/cache-key
+              {:rule rule
+               :target {:path "src/app/ledger.clj"
+                        :scope :public-fn
+                        :symbol "app.ledger/other-fn"
+                        :kind :defn
+                        :arglists ["[ledger entry]"]
+                        :location {:line 42 :col 1 :end-line 45 :end-col 15}}
+               :state "(defn post-entry [ledger entry] entry)"
+               :provider :solon/mock
+               :model "mock/v1"})]
+      (is (= k1 k2) "Moving a function to another line must preserve cache key")
+      (is (not= k1 k3) "Different symbol name must produce a distinct cache key"))))

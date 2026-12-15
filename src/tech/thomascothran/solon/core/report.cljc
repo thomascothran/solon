@@ -61,6 +61,9 @@
     (sort-by (fn [f]
                [(severity-rank (:severity f))
                 (get-in f [:target :path] "")
+                (get-in f [:target :location :line] 0)
+                (get-in f [:target :location :col] 0)
+                (get-in f [:target :symbol] "")
                 (str (:rule-id f))
                 (str (:question-id f))])
              findings)))
@@ -70,6 +73,9 @@
   (vec
     (sort-by (fn [e]
                [(get-in e [:target :path] "")
+                (get-in e [:target :location :line] 0)
+                (get-in e [:target :location :col] 0)
+                (get-in e [:target :symbol] "")
                 (str (:rule-id e))
                 (str (:type e))])
              errors)))
@@ -79,9 +85,30 @@
   (vec
     (sort-by (fn [u]
                (if (map? u)
-                 [(get-in u [:target :path] "") (str (:rule-id u))]
-                 [(str u) ""]))
+                 [(get-in u [:target :path] "")
+                  (get-in u [:target :location :line] 0)
+                  (get-in u [:target :location :col] 0)
+                  (get-in u [:target :symbol] "")
+                  (str (:rule-id u))]
+                 [(str u) 0 0 "" ""]))
              units)))
+
+(defn- format-path-location
+  [target]
+  (let [path (or (:path target) "<unknown>")
+        {:keys [line col]} (:location target)]
+    (cond
+      (and (integer? line) (integer? col)) (str path ":" line ":" col)
+      (integer? line) (str path ":" line)
+      :else path)))
+
+(defn- format-target-location
+  [target]
+  (let [path+loc (format-path-location target)
+        sym (:symbol target)]
+    (if (and (string? sym) (not (str/blank? sym)))
+      (str path+loc " (" sym ")")
+      path+loc)))
 
 (defn- format-git-scope-label
   [{:keys [mode ref range base]}]
@@ -142,7 +169,7 @@
 (defn- format-finding
   [{:keys [severity target rule-id question-id message answer answers predicate]}]
   (let [tag (str "[" (str/upper-case (name severity)) "]")
-        loc (:path target)
+        loc (format-target-location target)
         id-label (if question-id
                    (str rule-id " / " question-id)
                    (str rule-id " / :verdict"))
@@ -155,7 +182,7 @@
 
 (defn- format-error
   [{:keys [type target rule-id message]}]
-  (let [loc (or (:path target) "<unknown>")]
+  (let [loc (format-target-location target)]
     (str "[ERROR] " loc
          (when rule-id (str " (" rule-id ")"))
          " — " (or type :solon/error) "\n"
@@ -203,10 +230,18 @@
       (str/replace "|" "\\|")
       (str/replace #"\r?\n" " ")))
 
+(defn- format-md-target-location
+  [target]
+  (let [path+loc (format-path-location target)
+        sym (:symbol target)]
+    (if (and (string? sym) (not (str/blank? sym)))
+      (str "`" (md-escape-cell path+loc) "` (`" (md-escape-cell sym) "`)")
+      (str "`" (md-escape-cell path+loc) "`"))))
+
 (defn- format-md-finding-row
   [{:keys [severity target rule-id question-id message answer answers predicate]}]
   (let [sev (str "**" (str/upper-case (name severity)) "**")
-        loc (str "`" (md-escape-cell (:path target)) "`")
+        loc (format-md-target-location target)
         rule-col (str "`" (md-escape-cell (if question-id
                                              (str rule-id " / " question-id)
                                              (str rule-id " / :verdict"))) "`")
@@ -221,8 +256,8 @@
 
 (defn- format-md-error-item
   [{:keys [type target rule-id message]}]
-  (let [loc (or (:path target) "<unknown>")]
-    (str "- **ERROR** `" loc "`"
+  (let [loc (format-md-target-location target)]
+    (str "- **ERROR** " loc
          (when rule-id (str " (`" rule-id "`)"))
          " — `" (or type :solon/error) "`: "
          (or message "Evaluation failed closed."))))

@@ -2,7 +2,8 @@
   "Small, linear Pavlov bthreads coordinating a Solon order-bringing run."
   (:require [tech.thomascothran.pavlov.bthread :as b]
             [tech.thomascothran.solon.core.config :as config]
-            [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]))
+            [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]
+            [tech.thomascothran.solon.core.facts :as facts]))
 
 (defn- record-unit-outcome
   [state event]
@@ -39,13 +40,15 @@
         state))))
 
 (defn make-fact-extraction-bthread
-  "Request fact extraction for the configured root, ignore patterns, and required context specs."
+  "Request fact extraction for the configured root, ignore patterns, required
+   context specs, and derived extractor capabilities."
   [config root]
   (b/scenario
    [{:request #{{:type :solon/extract-facts
                  :root root
                  :ignore (:ignore config)
-                 :context-specs (config/required-context-specs config)}}
+                 :context-specs (config/required-context-specs config)
+                 :capabilities (facts/required-capabilities config)}}
      :hot true}]))
 
 (defn make-unit-collector-bthread
@@ -83,8 +86,10 @@
    [{:wait-on #{:solon/facts-extracted} :hot true}
     (fn [{:keys [event]}]
       (let [units (declarative-unit/match-rule-units (:rules config)
-                                                     (:files event)
-                                                     (or (:contexts event) {}))]
+                                                     (cond-> {:files (:files event)
+                                                              :contexts (or (:contexts event) {})}
+                                                       (some? (:clojure event))
+                                                       (assoc :clojure (:clojure event))))]
         (if (empty? units)
           {:bid {:request #{{:type :solon/units-settled
                              :findings []

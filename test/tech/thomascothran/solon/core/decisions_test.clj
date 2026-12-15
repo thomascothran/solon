@@ -220,3 +220,35 @@
       (is (= :refactor (get-in norm [:pr-type :choice])))
       (is (= 2.5 (get-in norm [:clarity :score])))
       (is (= 1.5 (get-in norm [:clarity :raw-score]))))))
+
+(deftest format-state-symbol-targets-test
+  (testing "format-state includes symbol metadata and omits volatile :location"
+    (let [st (decisions/format-state
+              {:target {:path "src/app/ledger.clj"
+                        :scope :public-fn
+                        :symbol "app.ledger/post-entry"
+                        :kind :defn
+                        :arglists ["[ledger entry]"]
+                        :location {:line 6 :col 1 :end-line 14 :end-col 20}}
+               :state "(defn post-entry [ledger entry] entry)"})]
+      (is (= {:target {:path "src/app/ledger.clj"
+                       :scope :public-fn
+                       :symbol "app.ledger/post-entry"
+                       :kind :defn
+                       :arglists ["[ledger entry]"]
+                       :content "(defn post-entry [ledger entry] entry)"}}
+             st))
+      (is (not (contains? (:target st) :location)))))
+
+  (testing "format-state preserves :missing-docstring? on :docstring targets"
+    (let [st (decisions/format-state
+              {:target {:path "src/app/ledger.clj"
+                        :scope :docstring
+                        :symbol "app.ledger/undocumented"
+                        :kind :defn
+                        :missing-docstring? true
+                        :location {:line 8 :col 1}}
+               :state ""})]
+      (is (true? (get-in st [:target :missing-docstring?])))
+      (is (= "" (get-in st [:target :content])))
+      (is (not (contains? (:target st) :location))))))

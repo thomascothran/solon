@@ -74,7 +74,50 @@ Create a `solon.edn` file at your project root. Each rule selects files with git
      :message "Files under commands/ should belong to the :commands layer."}}}]}
 ```
 
-You can also combine multiple questions into a single rule-level `:verdict` using `:and`, `:or`, and `:not` (for example, allowing logging while forbidding other side effects — see [examples/basic/solon.edn](examples/basic/solon.edn)).
+You can also:
+- Gate `:score` questions on both score and confidence using a map predicate (e.g. `{:score [:< 3.0] :confidence [:>= 0.80]}`) in addition to shorthand vectors (`[:< 3.0]`).
+- Combine multiple questions into a single rule-level `:verdict` using `:and`, `:or`, and `:not` (for example, allowing logging while forbidding other side effects — see [examples/basic/solon.edn](examples/basic/solon.edn)).
+
+### Target Scopes (`:scope`)
+
+By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScript/Babashka projects (`.clj`, `.cljs`, `.cljc`, `.bb`), rules can target individual symbols or docstrings and report exact `file:line:col (symbol)` locations:
+
+| `:scope` | Matched targets | `:content` sent to model | Finding location |
+| :--- | :--- | :--- | :--- |
+| `:file` *(default)* | Any matched file | Full file source | `path` |
+| `:public-fn` | Public top-level callables (`defn`, `defmacro`, `defmulti`, `(def f (fn ...))`, custom `:lint-as` `defn`/`defmacro`); excludes `defn-`, `^:private`, and plain value `def` | Exact defining form source | `path:line:col (ns/var)` |
+| `:fn` | All top-level callables (public + private) | Exact defining form source | `path:line:col (ns/var)` |
+| `:docstring` | Every `ns` and every public callable in matched Clojure files | Docstring text (or `""` with `:missing-docstring? true` when absent) | Docstring literal `path:line:col (symbol)`, or defining form `path:line:col` when missing |
+
+```clojure
+{:rules
+ [{:id :public-docstrings
+   :scope :docstring
+   :files ["src/**/*.clj" "!src/**/*_test.clj"]
+   :questions
+   {:helpful
+    {:type :score
+     :ask "Does this docstring clearly explain the symbol's purpose and contract?"
+     :levels ["Missing or useless" "Vague" "Adequate" "Clear" "Excellent"]
+     :warn {:score [:< 3.5] :confidence [:>= 0.70]}
+     :fail {:score [:< 2.5] :confidence [:>= 0.80]}
+     :message "Public namespaces and functions need clear docstrings."}}}
+
+  {:id :ledger-slice-placement
+   :scope :public-fn
+   :files ["src/domain/ledger/**/*.clj"]
+   :questions
+   {:domain
+    {:type :choice
+     :ask "Which vertical slice does this public function belong to?"
+     :options :domains
+     :fail {:not :ledger :confidence [:>= 0.80]}
+     :message "Public function belongs in another vertical slice."}}}]}
+```
+
+- **`clj-kondo` integration:** Pure `:file` configs never invoke `clj-kondo`. When any rule uses `:public-fn`, `:fn`, or `:docstring`, Solon runs in-process `clj-kondo.core/run!` if already on the JVM classpath, or shells out to the `clj-kondo` CLI on `PATH` (honoring `<root>/.clj-kondo/config.edn` `:lint-as` mappings). Missing `clj-kondo` fails closed with exit `2`.
+- **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
+- **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
 
 ### External Context Documents (`:contexts`)
 
@@ -128,7 +171,9 @@ bb solon --no-cache
 
 See [examples/basic/solon.edn](examples/basic/solon.edn) for a complete declarative rule configuration, and run `bb solon --help` for all flags.
 
-**Exit codes:** `0` for `:pass` (or `:warn` without `--strict`), `1` for `:fail` (or `:warn` with `--strict`), `2` for CLI usage, config, Git, or runtime errors.
+**Exit codes:** `0` for `:pass` (or `:warn` without `--strict`), `1` for `:fail` (or `:warn` with `--strict`), `2` for CLI usage, config, Git, extractor, or runtime errors.
+
+*(Tip: `--mock-responses` EDN maps can be keyed by `[rule-id path symbol]`, `[rule-id symbol]`, `symbol`, `[rule-id path]`, `path`, `rule-id`, or `:default`.)*
 
 ### Git-Scoped Checking (Commits, Diffs, PRs & Hooks)
 
@@ -164,7 +209,7 @@ bb solon --staged --strict
 
 ### Library API (Babashka / Clojure)
 
-Add Solon via `deps.edn` or `bb.edn` and invoke `tech.thomascothran.solon.api/check!`:
+Add Solon via `deps.edn` or `bb.edn` and invoke `tech.thomascothran.solon.api/check!` (full rule-set runs) or `tech.thomascothran.solon.api/evaluate!` (single ad-hoc typed decision call):
 
 ```clojure
 (require '[tech.thomascothran.solon.api :as solon])
@@ -180,6 +225,12 @@ Add Solon via `deps.edn` or `bb.edn` and invoke `tech.thomascothran.solon.api/ch
 ;;   :base "main"            ; combine with :working? true for branch + local WIP
 ;;   :working? true
 ;;   :staged? true
+
+;; Ad-hoc typed decision call with fail-closed budget & Malli validation
+(solon/evaluate!
+  {:state {:symbol "app.ledger/post-entry" :source "(defn post-entry [ledger entry] ...)"}
+   :questions {:pure? {:type :noul :ask "Is this function free of side effects?"}}
+   :provider :openrouter})
 ```
 
 ---

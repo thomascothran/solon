@@ -44,7 +44,7 @@
     "Exit codes:"
     "  0  :pass (or :warn without --strict)"
     "  1  :fail (or :warn with --strict)"
-    "  2  Config, CLI usage, Git, or runtime error"]))
+    "  2  Config, CLI usage, Git, extractor, or runtime error"]))
 
 (defn parse-args
   "Parse CLI args into an options map. Throws {:type :solon/cli-error} on invalid args."

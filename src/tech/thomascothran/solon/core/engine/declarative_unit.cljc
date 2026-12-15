@@ -24,31 +24,24 @@
      monolith that cannot compose or short-circuit alongside custom rule
      bthreads."
   (:require [tech.thomascothran.pavlov.bthread :as b]
-            [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.decisions :as decisions]
-            [tech.thomascothran.solon.core.predicates :as predicates]
-            [tech.thomascothran.solon.core.selector :as selector]))
+            [tech.thomascothran.solon.core.facts :as facts]
+            [tech.thomascothran.solon.core.predicates :as predicates]))
 
 (defn match-rule-units
-  "Match configured rules against extracted file facts and optional resolved contexts,
-   returning an ordered vector of evaluation units {:unit-id :rule :target :content :context}."
-  ([rules files] (match-rule-units rules files {}))
+  "Match configured rules against normalized facts ({:files :contexts :clojure})
+   or legacy (rules files) / (rules files resolved-contexts) arguments, returning
+   an ordered vector of evaluation units."
+  ([rules files-or-facts]
+   (if (map? files-or-facts)
+     (facts/resolve-rule-units rules files-or-facts)
+     (facts/resolve-rule-units rules {:files files-or-facts :contexts {}})))
   ([rules files resolved-contexts]
-   (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
-         all-paths (vec (sort (keys files-by-path)))]
-     (vec
-       (for [rule rules
-             :let [matched-paths (selector/select-files (:files rule) all-paths)
-                   rule-context (when (seq matched-paths)
-                                  (config/resolve-rule-context rule resolved-contexts))]
-             matched-path matched-paths
-             :let [file-fact (get files-by-path matched-path)]]
-         (cond-> {:unit-id [(:id rule) matched-path]
-                  :rule rule
-                  :target {:path matched-path
-                           :scope (:scope rule)}
-                  :content (:content file-fact)}
-           (some? rule-context) (assoc :context rule-context)))))))
+   (facts/resolve-rule-units rules {:files files :contexts resolved-contexts}))
+  ([rules files resolved-contexts clojure-facts]
+   (facts/resolve-rule-units rules {:files files
+                                    :contexts resolved-contexts
+                                    :clojure clojure-facts})))
 
 (defn make-unsupported-scope-bthread
   "Fail closed when a rule targets a scope not yet implemented."
@@ -64,7 +57,23 @@
                            :rule-id rule-id
                            :target target
                            :scope scope
-                           :message (str "Scope " scope " is not yet implemented; only :file is supported in this phase.")}}}
+                           :message (str "Scope " scope " is not supported; expected one of "
+                                         (pr-str facts/supported-scopes) ".")}}}
+       :hot true}])))
+
+(defn make-extraction-error-bthread
+  "Fail closed when fact extraction failed for a matched target (e.g. Clojure parse error)."
+  [{:keys [unit-id rule target extraction-error]}]
+  (let [rule-id (:id rule)]
+    (b/scenario
+     [{:request #{{:type :solon/unit-failed
+                   :unit-id unit-id
+                   :rule-id rule-id
+                   :target target
+                   :error (merge {:type :solon/parse-error
+                                  :rule-id rule-id
+                                  :target target}
+                                 extraction-error)}}
        :hot true}])))
 
 (defn make-dry-run-bthread
@@ -254,10 +263,13 @@
 (defn make-declarative-unit-bthreads
   "Compile a single declarative (rule, target) evaluation unit into a map of
    small, linear collaborating Pavlov bthreads."
-  [{:keys [unit-id rule dry-run?] :as unit}]
+  [{:keys [unit-id rule dry-run? extraction-error] :as unit}]
   (cond
-    (not= :file (:scope rule))
+    (not (contains? facts/supported-scopes (:scope rule)))
     {[::unsupported-scope unit-id] (make-unsupported-scope-bthread unit)}
+
+    (some? extraction-error)
+    {[::extraction-error unit-id] (make-extraction-error-bthread unit)}
 
     dry-run?
     {[::dry-run unit-id] (make-dry-run-bthread unit)}

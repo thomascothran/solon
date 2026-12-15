@@ -1,5 +1,6 @@
 {:paths ["src"]
  :deps {babashka/fs {:mvn/version "0.5.33"}
+        borkdude/edamame {:mvn/version "1.5.37"}
         tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}
  ;; Google's Maven Central mirror first, Maven Central itself as a fallback.
  ;; Maven Central rate-limits (HTTP 429) shared egress IPs such as cloud CI

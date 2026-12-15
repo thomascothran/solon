@@ -112,6 +112,68 @@
       (is (= :base-working (get-in (edn/read-string (report/format-edn scoped)) [:git-scope :mode])))
       (is (= "base-working" (get-in (json/read-str (report/format-json scoped)) [:git-scope :mode])))))
 
+  (testing "symbol-level targets render file:line:col (symbol) across terminal, markdown, edn, and json with deterministic sorting"
+    (let [pol (policy/route
+               {:findings
+                [{:rule-id :docstrings
+                  :question-id :helpful
+                  :target {:path "src/app/ledger.clj"
+                           :scope :docstring
+                           :symbol "app.ledger/zeta"
+                           :kind :defn
+                           :missing-docstring? true
+                           :location {:line 20 :col 1 :end-line 20 :end-col 20}}
+                  :severity :fail
+                  :message "Missing docstring."
+                  :predicate [:< 3.0]
+                  :answer {:type :score :score 1.0 :confidence 0.99}}
+                 {:rule-id :docstrings
+                  :question-id :helpful
+                  :target {:path "src/app/ledger.clj"
+                           :scope :docstring
+                           :symbol "app.ledger/alpha"
+                           :kind :defn
+                           :missing-docstring? false
+                           :location {:line 6 :col 3 :end-line 6 :end-col 18}}
+                  :severity :fail
+                  :message "Weak docstring."
+                  :predicate [:< 3.0]
+                  :answer {:type :score :score 2.0 :confidence 0.92}}]
+                :errors
+                [{:type :solon/parse-error
+                  :rule-id :docstrings
+                  :target {:path "src/app/broken.clj"
+                           :scope :docstring
+                           :location {:line 3 :col 1}}
+                  :message "Unexpected EOF"}]
+                :evaluated-units
+                [{:unit-id [:docstrings "src/app/ledger.clj" "app.ledger/zeta"]
+                  :rule-id :docstrings
+                  :target {:path "src/app/ledger.clj" :scope :docstring :symbol "app.ledger/zeta" :location {:line 20 :col 1}}
+                  :cached? false}
+                 {:unit-id [:docstrings "src/app/ledger.clj" "app.ledger/alpha"]
+                  :rule-id :docstrings
+                  :target {:path "src/app/ledger.clj" :scope :docstring :symbol "app.ledger/alpha" :location {:line 6 :col 3}}
+                  :cached? false}]})
+          term (report/format-terminal pol)
+          md (report/format-markdown pol)
+          edn-data (edn/read-string (report/format-edn pol))
+          json-data (json/read-str (report/format-json pol))]
+      (is (str/includes? term "[FAIL] src/app/ledger.clj:6:3 (app.ledger/alpha) (:docstrings / :helpful)"))
+      (is (str/includes? term "[FAIL] src/app/ledger.clj:20:1 (app.ledger/zeta) (:docstrings / :helpful)"))
+      (is (str/includes? term "[ERROR] src/app/broken.clj:3:1 (:docstrings) — :solon/parse-error"))
+      (is (< (str/index-of term "src/app/ledger.clj:6:3")
+             (str/index-of term "src/app/ledger.clj:20:1"))
+          "Findings in the same file should sort by line/col")
+      (is (str/includes? md "`src/app/ledger.clj:6:3` (`app.ledger/alpha`)"))
+      (is (str/includes? md "**ERROR** `src/app/broken.clj:3:1` (`:docstrings`)"))
+      (is (= ["app.ledger/alpha" "app.ledger/zeta"]
+             (mapv #(get-in % [:target :symbol]) (:findings edn-data))))
+      (is (= {:line 6 :col 3 :end-line 6 :end-col 18}
+             (get-in edn-data [:findings 0 :target :location])))
+      (is (= "app.ledger/alpha" (get-in json-data [:findings 0 :target :symbol])))
+      (is (= 6 (get-in json-data [:findings 0 :target :location :line])))))
+
   (testing "format-report rejects unsupported format"
     (let [ex (try
                (report/format-report :yaml sample-fail-policy)

@@ -26,21 +26,27 @@
 (defn make-extractor-bthread
   "Host-adapter bthread handling :solon/extract-facts using an injected extract-fn.
    extract-fn may return either a sequence of file facts [{:path :content} ...]
-   or a map {:files [...] :contexts {spec -> resolved-value}}."
+   or a map {:files [...] :contexts {spec -> resolved-value} :clojure {...}}."
   [extract-fn]
   (b/scenario
    [{:wait-on #{:solon/extract-facts}}
     (fn [{:keys [event state]}]
-      (let [res (extract-fn {:root (:root event)
-                             :ignore (:ignore event)
-                             :context-specs (:context-specs event)})
+      (let [req (cond-> {:root (:root event)
+                         :ignore (:ignore event)
+                         :context-specs (:context-specs event)}
+                  (contains? event :capabilities)
+                  (assoc :capabilities (:capabilities event)))
+            res (extract-fn req)
             files (if (map? res) (:files res) res)
-            contexts (if (map? res) (or (:contexts res) {}) {})]
+            contexts (if (map? res) (or (:contexts res) {}) {})
+            clojure-facts (when (map? res) (:clojure res))
+            extracted-ev (cond-> {:type :solon/facts-extracted
+                                  :files files
+                                  :contexts contexts}
+                           (some? clojure-facts) (assoc :clojure clojure-facts))]
         {:bid {:wait-on #{:solon/extract-facts}
                :bthreads {[::facts-resp state]
-                          (b/scenario [{:request #{{:type :solon/facts-extracted
-                                                    :files files
-                                                    :contexts contexts}}}])}}
+                          (b/scenario [{:request #{extracted-ev}}])}}
          :state (inc state)
          :next-step :current}))]
    {:initial-state 0}))

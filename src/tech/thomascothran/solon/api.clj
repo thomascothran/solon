@@ -15,7 +15,9 @@
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.engine :as engine]
+            [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.report :as report]
+            [tech.thomascothran.solon.extractor.clojure :as clj-extractor]
             [tech.thomascothran.solon.host.credentials :as creds]
             [tech.thomascothran.solon.host.fs :as host-fs]
             [tech.thomascothran.solon.host.git :as host-git]
@@ -261,7 +263,7 @@
    - :kill-after     timeout ms (default 120000)"
   ([] (check! {}))
   ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
-            budget-fn kill-after]
+            budget-fn kill-after kondo-runner kondo-bin]
      :or {root "."
           format :terminal
           dry-run? false
@@ -283,6 +285,7 @@
                       (string? config) (load-config config)
                       :else (load-config {:root root}))
            context-specs (config/required-context-specs resolved)
+           capabilities (facts/required-capabilities resolved)
            git-extracted (when git-scope-spec
                            (host-git/extract-git-file-facts {:root root
                                                              :ignore (:ignore resolved)
@@ -292,12 +295,25 @@
                           (host-fs/extract-facts {:root root
                                                   :ignore (:ignore resolved)
                                                   :context-specs context-specs}))
+           base-extracted (when-not extract-fn
+                            (if git-extracted
+                              {:files (:files git-extracted)
+                               :contexts (:contexts git-extracted)}
+                              fs-extracted))
+           clojure-facts (when (and base-extracted
+                                    (facts/clojure-capabilities? capabilities))
+                           (let [clj-files (facts/select-clojure-files (:rules resolved)
+                                                                       (:files base-extracted))]
+                             (clj-extractor/extract-clojure-facts
+                              (cond-> {:files clj-files
+                                       :root root}
+                                kondo-runner (assoc :kondo-runner kondo-runner)
+                                kondo-bin (assoc :kondo-bin kondo-bin)))))
            eff-git-scope (:git-scope git-extracted)
-           eff-extract-fn (cond
-                            extract-fn extract-fn
-                            git-extracted (constantly {:files (:files git-extracted)
-                                                       :contexts (:contexts git-extracted)})
-                            :else (constantly fs-extracted))
+           eff-extract-fn (if extract-fn
+                            extract-fn
+                            (constantly (cond-> base-extracted
+                                          (some? clojure-facts) (assoc :clojure clojure-facts))))
            setup (when-not (or ai-config ai-handler)
                    (build-ai-setup resolved opts))
            eff-ai-config (or ai-config (:ai-config setup))

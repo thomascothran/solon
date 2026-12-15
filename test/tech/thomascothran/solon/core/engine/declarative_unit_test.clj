@@ -137,7 +137,7 @@
 
 (deftest declarative-unit-model-check-test
   (testing "Unsupported scope fails closed without touching cache or model"
-    (let [unit (make-unit "src/app/rules/a.clj" :scope :public-fn)
+    (let [unit (make-unit "src/app/rules/a.clj" :scope :unknown-scope)
           result (check/check
                    {:bthreads (declarative-unit/make-declarative-unit-bthreads unit)
                     :environment-bthreads {:terminator (make-unit-terminator #{(:unit-id unit)})}
@@ -145,6 +145,45 @@
                                       :no-io (make-safety-no-cache-or-model-events)}
                     :possible #{:solon/unit-failed ::all-units-settled}})]
       (is (nil? result) (str "Unsupported scope model check failed: " (pr-str result)))))
+
+  (testing "Extraction error (e.g. Clojure parse error) fails closed without touching cache or model"
+    (let [unit (assoc (make-unit "src/app/rules/broken.clj" :scope :public-fn :dry-run? true)
+                      :extraction-error {:type :solon/parse-error
+                                         :path "src/app/rules/broken.clj"
+                                         :message "Unexpected EOF"
+                                         :location {:line 2 :col 1}})
+          result (check/check
+                   {:bthreads (declarative-unit/make-declarative-unit-bthreads unit)
+                    :environment-bthreads {:terminator (make-unit-terminator #{(:unit-id unit)})}
+                    :safety-bthreads {:single-settlement (make-safety-single-settlement-per-unit)
+                                      :no-io (make-safety-no-cache-or-model-events)}
+                    :possible #{:solon/unit-failed ::all-units-settled}})]
+      (is (nil? result) (str "Extraction error model check failed: " (pr-str result)))))
+
+  (testing "Symbol-scoped (:public-fn / :fn / :docstring) live units obey cache, budget, and settlement invariants"
+    (doseq [sc [:public-fn :fn :docstring]]
+      (let [unit (-> (make-unit "src/app/rules/a.clj" :scope sc)
+                     (assoc :unit-id [:purity "src/app/rules/a.clj" "app.rules.a/foo"])
+                     (update :target assoc :symbol "app.rules.a/foo" :kind :defn :location {:line 4 :col 1}))
+            uid (:unit-id unit)
+            result (check/check
+                     {:bthreads (declarative-unit/make-declarative-unit-bthreads unit)
+                      :environment-bthreads {:cache (make-env-cache {:impl {:type :noul :noul 0.10}})
+                                             :provider (make-env-provider {:impl {:type :noul :noul 0.90}})
+                                             :terminator (make-unit-terminator #{uid})}
+                      :safety-bthreads {:single-settlement (make-safety-single-settlement-per-unit)
+                                        :store-only-after-eval (make-safety-cache-store-only-after-model-evaluated #{uid})}
+                      :possible #{[:solon/cache-hit uid]
+                                  [:solon/cache-miss uid]
+                                  [:solon/budget-ok uid]
+                                  [:solon/budget-exceeded uid]
+                                  [:solon/model-evaluated uid]
+                                  [:solon/model-failed uid]
+                                  :solon/cache-store
+                                  :solon/unit-evaluated
+                                  :solon/unit-failed
+                                  ::all-units-settled}})]
+        (is (nil? result) (str "Symbol scope " sc " model check failed: " (pr-str result))))))
 
   (testing "Dry-run skips unit without touching cache or model"
     (let [unit (make-unit "src/app/rules/a.clj" :dry-run? true)
