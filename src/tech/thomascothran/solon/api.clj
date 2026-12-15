@@ -85,8 +85,8 @@
             timeout-ms (or (:timeout-ms cfg-prov) default-timeout-ms)]
         (when (and (not dry-run?) (nil? resolved-key))
           (throw (ex-info (if (= prov-key :typesafe-decisions)
-                            "TypeSafe API key missing: set TYPESAFE_API_KEY or configure ~/.pi/agent/auth.json"
-                            "OpenRouter API key missing: set OPENROUTER_API_KEY or configure ~/.pi/agent/auth.json")
+                            "TypeSafe API key missing: set TYPESAFE_API_KEY or pass :api-key"
+                            "OpenRouter API key missing: set OPENROUTER_API_KEY or pass :api-key")
                           {:type :solon/missing-credentials})))
         {:provider prov-key
          :model effective-model
@@ -176,7 +176,6 @@
    - :provider       :openrouter | :openrouter-decisions | :typesafe | :typesafe-decisions | :mock
    - :model          model ID override string
    - :api-key        explicit API key override
-   - :auth-file      optional path to Pi auth.json override
    - :url / :endpoint optional provider endpoint override
    - :timeout-ms     request timeout in ms (default 30000)
    - :max-bytes      UTF-8 transport payload byte limit (default 512000)
@@ -194,7 +193,7 @@
                      :questions questions}
               target (assoc :target target)
               (some? context) (assoc :context context))
-        provider-cfg (select-keys opts [:auth-file :url :endpoint :timeout-ms
+        provider-cfg (select-keys opts [:url :endpoint :timeout-ms
                                         :max-bytes :max-chars :headers :extra-body])
         setup (when-not ai-config
                 (build-ai-setup {:provider provider-cfg}

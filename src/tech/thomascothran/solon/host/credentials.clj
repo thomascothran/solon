@@ -1,41 +1,25 @@
 (ns tech.thomascothran.solon.host.credentials
   "Host-side API key resolution for decision-model providers.
-   Checks explicit config/CLI option, environment variables, and Pi's auth.json.
+   Checks explicit config/CLI option and standard environment variables.
    Never logs or echoes secrets."
-  (:require [babashka.fs :as fs]
-            [clojure.string :as str]
-            [tech.thomascothran.pavlov.ai.json :as json]))
+  (:require [clojure.string :as str]))
 
-(defn default-auth-file
-  []
-  (or (System/getenv "PI_AUTH_FILE")
-      (let [agent-dir (or (System/getenv "PI_CODING_AGENT_DIR")
-                          (str (System/getProperty "user.home") "/.pi/agent"))]
-        (str agent-dir "/auth.json"))))
-
-(defn- read-auth-file-key
-  [auth-file provider-key]
-  (let [path (or auth-file (default-auth-file))]
-    (when (fs/regular-file? path)
-      (try
-        (let [parsed (json/read-str (slurp path))
-              k (get-in parsed [provider-key :key])]
-          (when (and (string? k) (not (str/blank? k)))
-            k))
-        (catch Exception _ nil)))))
+(defn- non-blank-string
+  [v]
+  (when (and (string? v) (not (str/blank? v)))
+    v))
 
 (defn resolve-api-key
   "Resolve API key for PROVIDER (:openrouter-decisions or :typesafe-decisions)
-   from explicit :api-key, environment variable, or Pi auth.json."
-  [provider {:keys [api-key auth-file]}]
-  (or (when (and (string? api-key) (not (str/blank? api-key)))
-        api-key)
-      (let [[env-var auth-key] (case provider
-                                 :openrouter-decisions ["OPENROUTER_API_KEY" :openrouter]
-                                 :typesafe-decisions   ["TYPESAFE_API_KEY" :typesafe]
-                                 [nil nil])
-            env-val (when env-var (System/getenv env-var))]
-        (or (when (and (string? env-val) (not (str/blank? env-val)))
-              env-val)
-            (when auth-key
-              (read-auth-file-key auth-file auth-key))))))
+   from explicit :api-key or standard environment variable
+   (OPENROUTER_API_KEY / TYPESAFE_API_KEY)."
+  ([provider]
+   (resolve-api-key provider nil))
+  ([provider {:keys [api-key getenv]}]
+   (let [getenv-fn (or getenv #(System/getenv %))]
+     (or (non-blank-string api-key)
+         (when-let [env-var (case provider
+                              :openrouter-decisions "OPENROUTER_API_KEY"
+                              :typesafe-decisions   "TYPESAFE_API_KEY"
+                              nil)]
+           (non-blank-string (getenv-fn env-var)))))))

@@ -19,6 +19,7 @@
                    [tech.thomascothran.solon.core.engine.adapters-test]
                    [tech.thomascothran.solon.core.report-test]
                    [tech.thomascothran.solon.cache.fs-test]
+                   [tech.thomascothran.solon.host.credentials-test]
                    [tech.thomascothran.solon.host.fs-test]
                    [tech.thomascothran.solon.host.git-test]
                    [tech.thomascothran.solon.extractor.clojure-test]
@@ -35,6 +36,7 @@
                                      'tech.thomascothran.solon.core.engine.adapters-test
                                      'tech.thomascothran.solon.core.report-test
                                      'tech.thomascothran.solon.cache.fs-test
+                                     'tech.thomascothran.solon.host.credentials-test
                                      'tech.thomascothran.solon.host.fs-test
                                      'tech.thomascothran.solon.host.git-test
                                      'tech.thomascothran.solon.extractor.clojure-test

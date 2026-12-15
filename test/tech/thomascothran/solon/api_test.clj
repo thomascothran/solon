@@ -4,7 +4,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tech.thomascothran.pavlov.ai.json :as json]
-            [tech.thomascothran.solon.api :as api]))
+            [tech.thomascothran.solon.api :as api]
+            [tech.thomascothran.solon.host.credentials :as creds]))
 
 (def example-root "examples/basic")
 (def example-mock "examples/basic/mock-responses.edn")
@@ -529,4 +530,23 @@
           (is (= 5 (get-in res [:policy-result :findings 0 :target :location :line])))))
       (finally
         (fs/delete-tree tmp)))))
+
+(deftest evaluate-missing-credentials-test
+  (let [orig-resolve creds/resolve-api-key]
+    (with-redefs [creds/resolve-api-key
+                  (fn [provider cfg]
+                    (orig-resolve provider (assoc cfg :getenv (constantly nil))))]
+      (doseq [[provider expected-msg]
+              [[:openrouter "OpenRouter API key missing: set OPENROUTER_API_KEY or pass :api-key"]
+               [:typesafe "TypeSafe API key missing: set TYPESAFE_API_KEY or pass :api-key"]]]
+        (testing (str "evaluate! throws :solon/missing-credentials for " provider)
+          (let [err (try
+                      (api/evaluate! {:provider provider
+                                      :state {:text "hello"}
+                                      :questions {:ok? {:type :noul :ask "Ok?"}}})
+                      nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+            (is (some? err))
+            (is (= :solon/missing-credentials (:type (ex-data err))))
+            (is (= expected-msg (ex-message err)))))))))
 
