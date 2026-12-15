@@ -1,15 +1,16 @@
 # Solon TODO
 
-Remaining planned work beyond the shipped file-scoped engine (declarative `solon.edn` config, `:catalogs`, gitignore selectors, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine, `pavlov-ai` integration, SHA-256 disk cache, file-level Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters, CLI, `api.clj`, `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
+Remaining planned work beyond the shipped file- and symbol-scoped engine (declarative `solon.edn` config, `:catalogs`, external `:contexts`, gitignore selectors, `:file`/`:public-fn`/`:fn`/`:docstring` scopes, `clj-kondo` + `edamame` Clojure extractor, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine, `pavlov-ai` integration, line-shift-stable SHA-256 disk cache, file-level Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters with `file:line:col (symbol)` locations, CLI, `api.clj` (`check!` + `evaluate!`), `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
 
 ## Settled Decisions
 
 - **Root namespace:** `tech.thomascothran.solon.*`
 - **Provider abstraction:** Powered by `tech.thomascothran/pavlov-ai` (`ai/make-handler` + `pavlov.io/make-subscriber!`) with Malli-validated answers and Cognitect anomalies, supporting `:openrouter-decisions`, `:typesafe-decisions`, and `:solon/mock` (plus `--dry-run`) through one uniform non-blocking event seam.
 - **Reusable catalogs:** Dedicated `:catalogs` map in `solon.edn` (e.g., `:catalogs {:domains {...}}`), referenced from `:choice` questions via `:options :domains`.
-- **CLI exit codes:** `0` for `:pass` and `:warn` (`--strict` promotes `:warn` to `1`), `1` for `:fail`, `2` for config, git, or runtime errors.
+- **CLI exit codes:** `0` for `:pass` and `:warn` (`--strict` promotes `:warn` to `1`), `1` for `:fail`, `2` for config, git, extractor, or runtime errors.
 - **Git scoping flags:** `--commit <ref>` (reads at `<ref>`), `--diff <A..B | A...B | ref>` (reads at right-hand ref for ranges, or working tree + untracked for a single ref), `--base <ref>` (committed PR diff `<ref>...HEAD`, composable with `--working` for branch + local WIP), `--working` (uncommitted changes vs `HEAD` + untracked), and `--staged` (staged index via `git cat-file blob :<path>`).
 - **Tiered confidence predicates:** `:noul` supports numeric thresholds, `:choice` supports `{:is :not :in :p :confidence}`, and `:score` supports both shorthand numeric vectors (`[:< 3.5]`) and map predicates (`{:score [:< 3.0] :confidence [:>= 0.80]}`) inline and inside compound `:verdict` expressions; `:fail` always takes precedence over `:warn`.
+- **Clojure extractor & symbol scopes:** Capability-driven extraction (`:file`-only configs never invoke `clj-kondo`); uses in-process `clj-kondo.core/run!` when on classpath or shells out to `clj-kondo` on `PATH` (honoring `.clj-kondo/config.edn` `:lint-as`), paired with `edamame` for exact AST/source/docstring locations, `.cljc` deduplication, and fail-closed parse errors (`:solon/parse-error`). Volatile `:location` is omitted from decision-model `:state` and SHA-256 cache keys so shifted line numbers preserve cache hits while findings report exact `file:line:col (symbol)`.
 - **Portability:** Pure `.cljc` core (no JVM-only APIs) behind thin Babashka/JVM host adapters so Squint JS remains viable later.
 
 ---
@@ -44,7 +45,7 @@ Remaining planned work beyond the shipped file-scoped engine (declarative `solon
 
 - [ ] Implement deterministic rules (e.g., module encapsulation: `domain/*/**` private to `domain/*`, require boundary enforcement)
 - [ ] Implement hybrid transitive graph rules (classify direct DB/I/O via decision model, propagate reachability deterministically through the require/call graph)
-- [ ] Extend Git diff/PR mode (`host/git.clj` + engine) to pull required surrounding graph context for changed files/symbols when graph rules are active
+- [ ] Extend Git diff/PR mode (`host/git.clj` + engine) with hunk-level diff filtering for symbol scopes and surrounding graph context loading when graph rules are active
 - [ ] Expose custom Pavlov bthread plugins and custom policy routers in `solon.edn`
 - [ ] **Verify:** Integration tests + Pavlov model-checking tests confirming custom bthreads compose and short-circuit cleanly with declarative rules
 
