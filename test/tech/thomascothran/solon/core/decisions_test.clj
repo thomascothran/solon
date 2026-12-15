@@ -177,3 +177,46 @@
         (is (ai-provider/anomaly? anomaly))
         (is (= :schema-violation (:kind anomaly)))
         (is (= :solon/invalid-response (:type err)))))))
+
+(deftest ad-hoc-decisions-and-criteria-schema-test
+  (testing "build-input, check-budget, and build-answer-schema support ad-hoc :state and :instructions/:criteria"
+    (let [qs {:sneaky? {:type :noul
+                        :instructions "Alters runtime behavior?"}
+              :pr-type {:type :choice
+                        :instructions "Classify PR."
+                        :criteria [:refactor :behavior-change]}
+              :clarity {:type :score
+                        :instructions "How clear?"
+                        :criteria ["Poor" "Good" "Great"]}}
+          req {:state {:diff "+ (inc x)" :files ["a.clj"]}
+               :questions qs}
+          input (decisions/build-input req)
+          budget (decisions/check-budget req {:max-bytes 10000})
+          schema (decisions/build-answer-schema {:questions qs})
+          raw-data (ai/call! {:provider :openrouter-decisions
+                              :provider-options
+                              {:model "typesafe/jev-1.14"
+                               :post! (fn [_ _]
+                                        {:status 200
+                                         :body (json/write-str
+                                                 {:answers
+                                                  {:sneaky? {:type "noul" :noul 0.12}
+                                                   :pr-type {:type "choice"
+                                                             :choice "refactor"
+                                                             :confidence 0.94
+                                                             :probabilities {:refactor 0.94
+                                                                             :behavior-change 0.06}}
+                                                   :clarity {:type "score"
+                                                             :score 1.5
+                                                             :confidence 0.85
+                                                             :legend {:0 "Poor" :1 "Good" :2 "Great"}
+                                                             :probabilities {:0 0.1 :1 0.4 :2 0.5}}}})})}
+                              :input input
+                              :schema schema})
+          norm (decisions/normalize-answers {:questions qs} raw-data)]
+      (is (= {:diff "+ (inc x)" :files ["a.clj"]} (:state input)))
+      (is (true? (:ok? budget)))
+      (is (= 0.12 (get-in norm [:sneaky? :noul])))
+      (is (= :refactor (get-in norm [:pr-type :choice])))
+      (is (= 2.5 (get-in norm [:clarity :score])))
+      (is (= 1.5 (get-in norm [:clarity :raw-score]))))))

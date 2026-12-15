@@ -5,9 +5,12 @@
    - load-config    Load and resolve a solon.edn config file
    - resolve-config Validate and resolve an in-memory config map
    - format-report  Render a policy-result as :terminal, :markdown, :edn, or :json
+   - evaluate!      Run a single ad-hoc typed decision evaluation with fail-closed budget & schema validation
    - check!         Run Solon against a project root and return structured results"
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
+            [tech.thomascothran.pavlov.ai :as ai]
+            [tech.thomascothran.pavlov.ai.provider :as ai-provider]
             [tech.thomascothran.solon.cache.fs :as cache-fs]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.decisions :as decisions]
@@ -146,6 +149,82 @@
           (cache-fs/make-fs-cache-bthread {:cache-dir dir
                                            :provider prov-key
                                            :model effective-model}))))))
+
+(defn- normalize-ad-hoc-mock-responses
+  [mock-responses questions]
+  (if (and (map? mock-responses)
+           (map? questions)
+           (not (contains? mock-responses :default))
+           (some #(contains? questions %) (keys mock-responses)))
+    {:default mock-responses}
+    mock-responses))
+
+(defn evaluate!
+  "Run a single ad-hoc typed decision evaluation against OpenRouter, TypeSafe
+   Decisions, or :solon/mock with pre-flight fail-closed budget checking, Malli
+   response validation, and canonical answer normalization (1-based :score with
+   0-based :raw-score preserved).
+
+   Options:
+   - :state          arbitrary structured state (map or string) passed to the model
+   - :questions      map of {q-id {:type :noul|:choice|:score :ask/:instructions ...}}
+   - :target         optional target map {:path ... :scope ...} (wraps :state when set)
+   - :context        optional context map attached to :state
+   - :rule-id        optional rule identifier for error metadata / mock lookup
+   - :provider       :openrouter | :openrouter-decisions | :typesafe | :typesafe-decisions | :mock
+   - :model          model ID override string
+   - :api-key        explicit API key override
+   - :auth-file      optional path to Pi auth.json override
+   - :url / :endpoint optional provider endpoint override
+   - :timeout-ms     request timeout in ms (default 30000)
+   - :max-bytes      UTF-8 transport payload byte limit (default 512000)
+   - :max-chars      optional serialized :state character limit
+   - :headers        optional extra HTTP headers
+   - :extra-body     optional extra request body fields
+   - :mock-responses map ({q-id ans} or {:default {q-id ans}}), fn, or EDN file path
+   - :ai-config      direct pavlov-ai config override
+   - :budget-fn      custom pre-flight budget guard
+   - :http-post-fn   Hato-shaped HTTP stub passed as :post! to pavlov-ai
+
+   Returns {:provider :model :answers}."
+  [{:keys [state questions target context rule-id ai-config budget-fn mock-responses] :as opts}]
+  (let [req (cond-> {:state state
+                     :questions questions}
+              target (assoc :target target)
+              (some? context) (assoc :context context))
+        provider-cfg (select-keys opts [:auth-file :url :endpoint :timeout-ms
+                                        :max-bytes :max-chars :headers :extra-body])
+        setup (when-not ai-config
+                (build-ai-setup {:provider provider-cfg}
+                                (cond-> opts
+                                  (some? mock-responses)
+                                  (assoc :mock-responses
+                                         (normalize-ad-hoc-mock-responses mock-responses questions)))))
+        eff-ai-config (or ai-config (:ai-config setup))
+        eff-provider (or (:provider setup) (:provider eff-ai-config) :custom)
+        eff-model (or (:model setup) (get-in eff-ai-config [:provider-options :model]))
+        eff-budget-fn (or budget-fn (:budget-fn setup) decisions/check-budget)
+        budget (eff-budget-fn req)]
+    (when-not (:ok? budget)
+      (let [err (cond-> (:error budget)
+                  rule-id (assoc :rule-id rule-id)
+                  target (assoc :target target))]
+        (throw (ex-info (or (:message err) "Input exceeds context budget") err))))
+    (let [input (decisions/build-input req)
+          schema (decisions/build-answer-schema {:questions questions})
+          provider-opts (cond-> (:provider-options eff-ai-config)
+                          rule-id (assoc :solon/rule-id rule-id)
+                          target (assoc :solon/target target))
+          result (ai/call! {:provider (:provider eff-ai-config)
+                            :provider-options provider-opts
+                            :input input
+                            :schema schema})]
+      (if (ai-provider/anomaly? result)
+        (let [err (decisions/anomaly->error rule-id target result)]
+          (throw (ex-info (:message err) err)))
+        {:provider eff-provider
+         :model eff-model
+         :answers (decisions/normalize-answers {:questions questions} result)}))))
 
 (defn check!
   "Execute Solon against a target codebase and return:

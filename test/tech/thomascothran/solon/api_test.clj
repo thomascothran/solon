@@ -197,3 +197,125 @@
       (finally
         (fs/delete-tree tmp-proj)
         (fs/delete-tree tmp-cache)))))
+
+(deftest api-check-preserves-evaluated-unit-answers-test
+  (testing "check! preserves normalized :answers on :evaluated-units (live, cached, and in EDN report)"
+    (let [tmp-cache (fs/create-temp-dir {:prefix "solon-api-ans-cache-"})
+          calls (atom 0)
+          cfg {:rules [{:id :io-check
+                        :files ["src/**/*.clj"]
+                        :questions {:does-io {:type :noul
+                                              :ask "Performs direct I/O?"
+                                              :fail [:>= 0.70]}
+                                    :layer {:type :choice
+                                            :ask "Architectural layer?"
+                                            :options {:domain "Pure business rules"
+                                                      :io "I/O adapter"}
+                                            :warn {:is :io :p [:>= 0.99]}}}}]}
+          http-stub (fn [_url _opts]
+                      (swap! calls inc)
+                      {:status 200
+                       :body (json/write-str
+                               {:answers {:does-io {:type "noul" :noul 0.08}
+                                          :layer {:type "choice"
+                                                  :choice "domain"
+                                                  :confidence 0.93
+                                                  :probabilities {:domain 0.93 :io 0.07}}}})})]
+      (try
+        (let [run-once #(api/check! {:config cfg
+                                     :extract-fn (fn [_] [{:path "src/billing.clj" :content "(ns billing)"}])
+                                     :provider :openrouter
+                                     :cache-dir (str tmp-cache)
+                                     :http-post-fn http-stub
+                                     :format :edn})
+              r1 (run-once)
+              r2 (run-once)
+              expected-answers {:does-io {:type :noul :noul 0.08}
+                                :layer {:type :choice
+                                        :choice :domain
+                                        :confidence 0.93
+                                        :probabilities {:domain 0.93 :io 0.07}}}
+              parsed (edn/read-string (:report r2))]
+          (is (= :pass (:verdict r1)))
+          (is (= 1 @calls))
+          (is (= expected-answers (get-in r1 [:policy-result :evaluated-units 0 :answers])))
+          (is (true? (get-in r2 [:policy-result :evaluated-units 0 :cached?])))
+          (is (= expected-answers (get-in r2 [:policy-result :evaluated-units 0 :answers])))
+          (is (= expected-answers (get-in parsed [:evaluated-units 0 :answers]))))
+        (finally
+          (fs/delete-tree tmp-cache))))))
+
+(deftest api-evaluate-ad-hoc-test
+  (testing "evaluate! runs a single ad-hoc decision call via HTTP stub with :instructions/:criteria"
+    (let [seen (atom nil)
+          res (api/evaluate!
+                {:state {:title "Refactor pricing" :diff "- a
++ b"}
+                 :questions {:pr-type {:type :choice
+                                       :instructions "Classify PR."
+                                       :criteria {:refactor "Behavior-preserving refactor"
+                                                  :behavior-change "Changes behavior"}}
+                             :sneaky? {:type :noul
+                                       :instructions "Hidden behavior change?"}
+                             :quality {:type :score
+                                       :instructions "Code quality?"
+                                       :criteria ["Bad" "Okay" "Good" "Great"]}}
+                 :provider :openrouter
+                 :http-post-fn (fn [_url {:keys [body]}]
+                                 (reset! seen (json/read-str body))
+                                 {:status 200
+                                  :body (json/write-str
+                                          {:answers
+                                           {:pr-type {:type "choice"
+                                                      :choice "refactor"
+                                                      :confidence 0.96
+                                                      :probabilities {:refactor 0.96
+                                                                      :behavior-change 0.04}}
+                                            :sneaky? {:type "noul" :noul 0.04}
+                                            :quality {:type "score"
+                                                      :score 2.4
+                                                      :confidence 0.88
+                                                      :legend {:0 "Bad" :1 "Okay" :2 "Good" :3 "Great"}
+                                                      :probabilities {:0 0.0 :1 0.1 :2 0.5 :3 0.4}}}})})})]
+      (is (= :openrouter-decisions (:provider res)))
+      (is (= {:title "Refactor pricing" :diff "- a
++ b"} (:state @seen)))
+      (is (= :refactor (get-in res [:answers :pr-type :choice])))
+      (is (= 0.04 (get-in res [:answers :sneaky? :noul])))
+      (is (= 3.4 (get-in res [:answers :quality :score])))
+      (is (= 2.4 (get-in res [:answers :quality :raw-score])))))
+
+  (testing "evaluate! supports flat :mock-responses maps"
+    (let [res (api/evaluate!
+                {:state {:diff "+ (def x 1)"}
+                 :questions {:sneaky? {:type :noul :ask "Hidden change?"}}
+                 :mock-responses {:sneaky? {:noul 0.77}}})]
+      (is (= :solon/mock (:provider res)))
+      (is (= 0.77 (get-in res [:answers :sneaky? :noul])))))
+
+  (testing "evaluate! fails closed on pre-flight budget overflow without calling HTTP"
+    (let [called? (atom false)
+          ex (try
+               (api/evaluate!
+                 {:state {:diff (apply str (repeat 500 "x"))}
+                  :questions {:q {:type :noul :ask "Ok?"}}
+                  :max-bytes 100
+                  :provider :openrouter
+                  :http-post-fn (fn [_ _] (reset! called? true) {:status 200 :body "{}"})})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))]
+      (is (some? ex))
+      (is (false? @called?))
+      (is (= :solon/context-budget-exceeded (:type (ex-data ex))))))
+
+  (testing "evaluate! maps HTTP 413 provider errors to :solon/context-budget-exceeded"
+    (let [ex (try
+               (api/evaluate!
+                 {:state {:diff "hi"}
+                  :questions {:q {:type :noul :ask "Ok?"}}
+                  :provider :openrouter
+                  :http-post-fn (fn [_ _] {:status 413 :body "Payload too large"})})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))]
+      (is (some? ex))
+      (is (= :solon/context-budget-exceeded (:type (ex-data ex)))))))

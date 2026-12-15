@@ -126,17 +126,19 @@
                                        :state content
                                        :answers answers}
                                 (some? context) (assoc :context context))}}
-             :state {:answers answers
-                     :findings findings}})
+             :state (cond-> {:answers answers
+                             :findings findings}
+                      (some? (:usage event)) (assoc :usage (:usage event)))})
           {:bid nil}))
       (fn [{:keys [state]}]
-        {:bid {:request #{{:type :solon/unit-evaluated
-                           :unit-id unit-id
-                           :rule-id rule-id
-                           :target target
-                           :cached? false
-                           :answers (:answers state)
-                           :findings (:findings state)}}
+        {:bid {:request #{(cond-> {:type :solon/unit-evaluated
+                                   :unit-id unit-id
+                                   :rule-id rule-id
+                                   :target target
+                                   :cached? false
+                                   :answers (:answers state)
+                                   :findings (:findings state)}
+                            (some? (:usage state)) (assoc :usage (:usage state)))}
                :hot true}})])))
 
 (defn make-budget-exceeded-bthread

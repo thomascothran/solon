@@ -349,3 +349,29 @@
           (is (= :fail (get-in res [:policy-result :verdict])))
           (is (= 1 (get-in res [:policy-result :counts :errors])))
           (is (= 2 (count @seen-inputs)) "Budget overflow must not call model"))))))
+
+(deftest engine-preserves-answers-and-usage-on-evaluated-units-test
+  (testing "evaluated-units retains :answers (live and cached) even when no findings trip, plus :usage when supplied"
+    (let [cache-atom (atom {})
+          custom-handler (fn [{:keys [event on-complete!]}]
+                           (on-complete!
+                             {:event {:type (:success-event-type event)
+                                      :call-id (:call-id event)
+                                      :data {:impl {:type :noul :noul 0.12}}
+                                      :usage {:input-tokens 42 :output-tokens 3}}}))
+          run-once #(engine/run! {:config sample-config
+                                  :root "."
+                                  :extract-fn (fn [_] [{:path "src/app/rules/clean.clj" :content "(ns clean)"}])
+                                  :cache-bthread (engine-cache/make-noop-cache-bthread cache-atom)
+                                  :ai-handler custom-handler})
+          r1 (run-once)
+          u1 (first (get-in r1 [:policy-result :evaluated-units]))
+          r2 (run-once)
+          u2 (first (get-in r2 [:policy-result :evaluated-units]))]
+      (is (= :pass (get-in r1 [:policy-result :verdict])))
+      (is (empty? (get-in r1 [:policy-result :findings])))
+      (is (= {:impl {:type :noul :noul 0.12}} (:answers u1)))
+      (is (= {:input-tokens 42 :output-tokens 3} (:usage u1)))
+      (is (false? (:cached? u1)))
+      (is (true? (:cached? u2)))
+      (is (= {:impl {:type :noul :noul 0.12}} (:answers u2))))))

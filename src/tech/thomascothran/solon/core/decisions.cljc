@@ -33,13 +33,20 @@
 
 (defn format-state
   "Format target metadata, source content, and optional resolved rule :context
-   into the structured decision-model :state map."
+   into the structured decision-model :state map. When TARGET is nil (ad-hoc
+   decision calls), passes STATE directly and attaches non-empty CONTEXT."
   [{:keys [target state context]}]
-  (cond-> {:target {:path (:path target)
-                    :scope (or (:scope target) :file)
-                    :content state}}
-    (seq context)
-    (assoc :context context)))
+  (if target
+    (cond-> {:target {:path (:path target)
+                      :scope (or (:scope target) :file)
+                      :content state}}
+      (seq context)
+      (assoc :context context))
+    (if (seq context)
+      (if (map? state)
+        (assoc state :context context)
+        {:state state :context context})
+      state)))
 
 (defn normalize-question
   "Convert a Solon question map (:type, :ask, :options/:levels) into a pavlov-ai
@@ -88,15 +95,16 @@
          :criteria (mapv str levels)}))))
 
 (defn build-input
-  "Build the pavlov-ai Decisions :input map {:state ... :questions ...} for a unit."
-  [{:keys [rule target state context]}]
-  (let [questions (:questions rule)]
-    (when (or (not (map? questions)) (empty? questions) (> (count questions) 256))
+  "Build the pavlov-ai Decisions :input map {:state ... :questions ...} for a unit
+   or ad-hoc decision request."
+  [{:keys [rule questions target state context]}]
+  (let [qs (or (:questions rule) questions)]
+    (when (or (not (map? qs)) (empty? qs) (> (count qs) 256))
       (throw (ex-info "Decision API requires 1-256 questions per call"
                       {:type :solon/invalid-request
-                       :question-count (count questions)})))
+                       :question-count (count qs)})))
     {:state (format-state {:target target :state state :context context})
-     :questions (into {} (map (fn [[k q]] [k (normalize-question q)]) questions))}))
+     :questions (into {} (map (fn [[k q]] [k (normalize-question q)]) qs))}))
 
 (defn- utf8-byte-length
   ^long [^String s]
@@ -149,7 +157,12 @@
        [:noul unit-prob]]
 
       :choice
-      (let [sorted-opts (vec (sort (map keyword (keys (:options q)))))
+      (let [raw-opts (or (:options q) (:criteria q))
+            opt-keys (cond
+                       (map? raw-opts) (keys raw-opts)
+                       (sequential? raw-opts) raw-opts
+                       :else [])
+            sorted-opts (vec (sort (map keyword opt-keys)))
             probs-map (into [:map {:closed true}] (map (fn [k] [k unit-prob]) sorted-opts))]
         [:map
          [:type [:enum :choice]]
@@ -161,7 +174,7 @@
            [:fn {:error/message "choice probabilities must sum to 1"} probabilities-sum-to-one?]]]])
 
       :score
-      (let [n-levels (count (:levels q))
+      (let [n-levels (count (or (:levels q) (:criteria q)))
             max-int (dec n-levels)
             max-wire (double max-int)
             probs-map (into [:map {:closed true}]

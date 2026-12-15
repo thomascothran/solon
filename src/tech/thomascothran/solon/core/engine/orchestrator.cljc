@@ -14,11 +14,14 @@
         (-> state
             (update :settled-ids conj uid)
             (update :findings into (:findings event))
-            (update :evaluated-units conj {:unit-id uid
-                                           :rule-id (:rule-id event)
-                                           :target (:target event)
-                                           :cached? (:cached? event)
-                                           :usage (:usage event)}))
+            (update :evaluated-units conj
+                    (cond-> {:unit-id uid
+                             :rule-id (:rule-id event)
+                             :target (:target event)
+                             :cached? (:cached? event)
+                             :usage (:usage event)}
+                      (some? (:answers event))
+                      (assoc :answers (:answers event)))))
 
         :solon/unit-skipped
         (-> state
