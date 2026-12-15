@@ -24,7 +24,7 @@
   #{:file :public-fn :fn :docstring})
 
 (def clojure-capabilities
-  #{:clojure/symbols :clojure/requires :clojure/var-usages})
+  #{:clojure/symbols :clojure/requires :clojure/var-usages :clojure/graph})
 
 (def ^:private defn-defs
   #{"clojure.core/defn" "cljs.core/defn"})
@@ -58,41 +58,98 @@
   "Return the set of extractor capabilities required by a single RULE."
   [rule]
   (let [scope (:scope rule)
-        explicit (:capabilities rule)]
+        explicit (:capabilities rule)
+        check (:check rule)
+        graph (:graph rule)]
     (cond-> #{:file/contents}
       (contains? symbol-scopes scope)
       (conj :clojure/symbols)
+
+      (= :forbid-requires (:type check))
+      (-> (conj :clojure/requires)
+          (cond-> (or (seq (:forbid-files check)) (seq (:allow-files check)))
+            (conj :clojure/graph)))
+
+      (= :module-encapsulation (:type check))
+      (into #{:clojure/requires :clojure/graph})
+
+      (= :forbid-var-usages (:type check))
+      (conj :clojure/var-usages)
+
+      (some? graph)
+      (-> (conj :clojure/graph)
+          (into (if (= :call (:edges graph))
+                  #{:clojure/symbols :clojure/var-usages}
+                  #{:clojure/requires})))
 
       (seq explicit)
       (into explicit))))
 
 (defn required-capabilities
-  "Derive the full set of extractor capabilities needed for a resolved CONFIG.
-   When every rule targets :file and declares no extra capabilities, returns
-   #{:file/contents} so language analyzers are skipped completely."
+  "Derive the full set of extractor capabilities needed for a resolved CONFIG
+   (aggregating across :rules and :plugins). When every rule targets :file and
+   no deterministic/graph rules or plugin capabilities request Clojure analysis,
+   returns #{:file/contents} so language analyzers are skipped completely."
   [resolved-config]
-  (reduce (fn [acc rule]
-            (into acc (rule-capabilities rule)))
-          #{:file/contents}
-          (:rules resolved-config)))
+  (let [from-rules (reduce (fn [acc rule]
+                             (into acc (rule-capabilities rule)))
+                           #{:file/contents}
+                           (:rules resolved-config))]
+    (reduce (fn [acc plugin]
+              (if (seq (:capabilities plugin))
+                (into acc (:capabilities plugin))
+                acc))
+            from-rules
+            (:plugins resolved-config))))
 
 (defn clojure-capabilities?
   "Return true if CAPABILITIES requires any :clojure/* extraction."
   [capabilities]
   (boolean (some #(= "clojure" (namespace %)) capabilities)))
 
+(defn graph-capabilities?
+  "Return true if CAPABILITIES requires full codebase Clojure graph context."
+  [capabilities]
+  (contains? capabilities :clojure/graph))
+
+(defn location-overlaps-changed-lines?
+  "Return true when 1-based LOCATION ({:line :end-line}) overlaps CHANGED-RANGES.
+   CHANGED-RANGES may be nil, :all (no filtering / new file), or a sequence of
+   inclusive [start-line end-line] pairs."
+  [location changed-ranges]
+  (cond
+    (or (nil? changed-ranges) (= :all changed-ranges))
+    true
+
+    (empty? changed-ranges)
+    false
+
+    :else
+    (let [start-line (or (:line location) 0)
+          end-line (or (:end-line location) start-line)]
+      (boolean
+       (some (fn [[r-start r-end]]
+               (and (<= r-start end-line)
+                    (>= r-end start-line)))
+             changed-ranges)))))
+
 (defn clojure-target-paths
-  "Return the sorted vector of normalized Clojure file paths matched by at least
-   one rule in RULES that requires :clojure/* capabilities."
+  "Return the sorted vector of normalized Clojure file paths to analyze.
+   When any rule requires :clojure/graph, returns all Clojure files in FILES so
+   cross-file require and call graphs are complete; otherwise returns only
+   Clojure files matched by rules requiring :clojure/* capabilities."
   [rules files]
   (let [all-paths (vec (sort (map (comp selector/normalize-path :path) files)))
-        clj-rules (filter #(clojure-capabilities? (rule-capabilities %)) rules)]
-    (->> clj-rules
-         (mapcat #(selector/select-files (:files %) all-paths))
-         (filter clojure-file?)
-         distinct
-         sort
-         vec)))
+        needs-graph? (boolean (some #(graph-capabilities? (rule-capabilities %)) rules))]
+    (if needs-graph?
+      (vec (filter clojure-file? all-paths))
+      (let [clj-rules (filter #(clojure-capabilities? (rule-capabilities %)) rules)]
+        (->> clj-rules
+             (mapcat #(selector/select-files (:files %) all-paths))
+             (filter clojure-file?)
+             distinct
+             sort
+             vec)))))
 
 (defn select-clojure-files
   "Filter FILES to normalized Clojure file maps matched by at least one rule in
@@ -468,17 +525,31 @@
                               :rule-id (:id rule)
                               :target target)}))
 
+(defn semantic-rule?
+  "Return true when RULE is a standard semantic question rule (neither
+   deterministic :check nor hybrid transitive :graph)."
+  [rule]
+  (and (nil? (:check rule))
+       (nil? (:graph rule))))
+
 (defn resolve-rule-units
-  "Expand configured RULES against normalized FACTS ({:files :contexts :clojure})
-   into an ordered vector of evaluation units {:unit-id :rule :target :content :context}
-   (or fail-closed {:extraction-error ...} units when a matched Clojure file failed to parse)."
-  [rules {:keys [files contexts clojure]}]
+  "Expand configured semantic RULES against normalized FACTS
+   ({:files :contexts :clojure :changed-lines}) into an ordered vector of
+   evaluation units {:unit-id :rule :target :content :context} (or fail-closed
+   {:extraction-error ...} units when a matched Clojure file failed to parse).
+   When :changed-lines is present (Git hunk diff mode), symbol scopes
+   (:public-fn, :fn, :docstring) are filtered to definitions overlapping a
+   changed hunk."
+  [rules {:keys [files contexts clojure changed-lines]}]
   (let [resolved-contexts (or contexts {})
         files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
         all-paths (vec (sort (keys files-by-path)))
         defs-by-path (group-by :path (:definitions clojure))
         ns-by-path (group-by :path (:namespaces clojure))
-        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))]
+        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+        changed-by-path (when (map? changed-lines)
+                          (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
+        semantic-rules (filter semantic-rule? rules)]
     (vec
      (mapcat
       (fn [rule]
@@ -503,9 +574,11 @@
              (fn [matched-path]
                (if-let [err (get errors-by-path matched-path)]
                  [(make-parse-error-unit rule matched-path err)]
-                 (let [defs (->> (get defs-by-path matched-path)
+                 (let [hunks (when changed-by-path (get changed-by-path matched-path))
+                       defs (->> (get defs-by-path matched-path)
                                  (filter :callable?)
                                  (filter #(or (= scope :fn) (not (:private? %))))
+                                 (filter #(location-overlaps-changed-lines? (:location %) hunks))
                                  vec)]
                    (for [[uid d] (build-symbol-unit-ids rule-id matched-path defs :symbol)]
                      (cond-> {:unit-id uid
@@ -525,7 +598,8 @@
              (fn [matched-path]
                (if-let [err (get errors-by-path matched-path)]
                  [(make-parse-error-unit rule matched-path err)]
-                 (let [ns-items (map (fn [n]
+                 (let [hunks (when changed-by-path (get changed-by-path matched-path))
+                       ns-items (map (fn [n]
                                        {:symbol (:ns n)
                                         :kind :ns
                                         :doc (:doc n)
@@ -542,6 +616,10 @@
                                              :location (:location d)
                                              :doc-location (:doc-location d)})))
                        items (->> (concat ns-items fn-items)
+                                  (filter (fn [item]
+                                            (or (location-overlaps-changed-lines? (:location item) hunks)
+                                                (and (:doc-location item)
+                                                     (location-overlaps-changed-lines? (:doc-location item) hunks)))))
                                   (sort-by (fn [item]
                                              [(get-in item [:location :line] 0)
                                               (get-in item [:location :col] 0)
@@ -572,4 +650,4 @@
                                 :scope scope}
                        :content (:content file-fact)}
                 (some? rule-context) (assoc :context rule-context))))))
-      rules))))
+      semantic-rules))))

@@ -17,6 +17,7 @@
             [tech.thomascothran.solon.core.engine :as engine]
             [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.report :as report]
+            [tech.thomascothran.solon.core.rules :as rules]
             [tech.thomascothran.solon.extractor.clojure :as clj-extractor]
             [tech.thomascothran.solon.host.credentials :as creds]
             [tech.thomascothran.solon.host.fs :as host-fs]
@@ -227,6 +228,80 @@
          :model eff-model
          :answers (decisions/normalize-answers {:questions questions} result)}))))
 
+(defn- resolve-callable-ref!
+  "Resolve a qualified Clojure symbol (via requiring-resolve) or function into a callable fn.
+   Fails closed with {:type :solon/plugin-error} on resolution failure."
+  [sym-or-fn kind id]
+  (cond
+    (fn? sym-or-fn)
+    sym-or-fn
+
+    (qualified-symbol? sym-or-fn)
+    (let [resolved (try
+                     (requiring-resolve sym-or-fn)
+                     (catch Exception e
+                       (throw (ex-info (str "Failed to resolve " kind " " (when id (str (pr-str id) " "))
+                                            "symbol " sym-or-fn ": " (ex-message e))
+                                       {:type :solon/plugin-error
+                                        :kind kind
+                                        :id id
+                                        :symbol sym-or-fn}
+                                       e))))]
+      (when (nil? resolved)
+        (throw (ex-info (str "Could not resolve " kind " " (when id (str (pr-str id) " "))
+                             "symbol: " sym-or-fn)
+                        {:type :solon/plugin-error
+                         :kind kind
+                         :id id
+                         :symbol sym-or-fn})))
+      (let [f @resolved]
+        (when-not (ifn? f)
+          (throw (ex-info (str "Resolved " kind " " sym-or-fn " is not callable")
+                          {:type :solon/plugin-error
+                           :kind kind
+                           :id id
+                           :symbol sym-or-fn})))
+        f))
+
+    :else
+    (throw (ex-info (str "Invalid " kind " reference (expected qualified symbol or fn): "
+                         (pr-str sym-or-fn))
+                    {:type :solon/plugin-error
+                     :kind kind
+                     :id id}))))
+
+(defn- resolve-plugins!
+  [config-plugins extra-plugins]
+  (let [all-plugins (into (vec (or config-plugins [])) (or extra-plugins []))]
+    (mapv (fn [{:keys [id bthread bthread-fn await? capabilities config]}]
+            (when-not (keyword? id)
+              (throw (ex-info (str "Plugin requires a keyword :id: " (pr-str id))
+                              {:type :solon/plugin-error})))
+            (let [f (resolve-callable-ref! (or bthread-fn bthread) "plugin" id)]
+              (cond-> {:id id
+                       :bthread-fn f
+                       :await? (boolean await?)}
+                (seq capabilities) (assoc :capabilities (set capabilities))
+                (some? config)     (assoc :config config))))
+          all-plugins)))
+
+(defn- resolve-policy!
+  [resolved-config policy-fn policy-config]
+  (let [cfg-policy (:policy resolved-config)
+        eff-fn (cond
+                 (some? policy-fn) (resolve-callable-ref! policy-fn "policy router" :policy)
+                 (some? (:router cfg-policy)) (resolve-callable-ref! (:router cfg-policy) "policy router" :policy)
+                 :else nil)
+        eff-cfg (if (some? policy-config)
+                  policy-config
+                  (:config cfg-policy))]
+    {:policy-fn eff-fn
+     :policy-config eff-cfg}))
+
+(defn- rules-need-model?
+  [resolved-config]
+  (boolean (some #(not (rules/deterministic-rule? %)) (:rules resolved-config))))
+
 (defn check!
   "Execute Solon against a target codebase and return:
    {:verdict :pass|:warn|:fail
@@ -262,7 +337,7 @@
    - :kill-after     timeout ms (default 120000)"
   ([] (check! {}))
   ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
-            budget-fn kill-after kondo-runner kondo-bin]
+            budget-fn kill-after kondo-runner kondo-bin plugins policy-fn policy-config]
      :or {root "."
           format :terminal
           dry-run? false
@@ -283,26 +358,48 @@
                       (map? config) (config/resolve-config config)
                       (string? config) (load-config config)
                       :else (load-config {:root root}))
+           resolved-plugins (resolve-plugins! (:plugins resolved) plugins)
+           {eff-policy-fn :policy-fn eff-policy-cfg :policy-config}
+           (resolve-policy! resolved policy-fn policy-config)
            context-specs (config/required-context-specs resolved)
-           capabilities (facts/required-capabilities resolved)
+           capabilities (reduce (fn [acc p]
+                                  (if (seq (:capabilities p))
+                                    (into acc (:capabilities p))
+                                    acc))
+                                (facts/required-capabilities resolved)
+                                resolved-plugins)
+           needs-graph? (facts/graph-capabilities? capabilities)
            git-extracted (when git-scope-spec
                            (host-git/extract-git-file-facts {:root root
                                                              :ignore (:ignore resolved)
                                                              :scope git-scope-spec
-                                                             :context-specs context-specs}))
+                                                             :context-specs context-specs
+                                                             :load-graph-context? needs-graph?}))
            fs-extracted (when (and (nil? extract-fn) (nil? git-scope-spec))
                           (host-fs/extract-facts {:root root
                                                   :ignore (:ignore resolved)
                                                   :context-specs context-specs}))
            base-extracted (when-not extract-fn
                             (if git-extracted
-                              {:files (:files git-extracted)
-                               :contexts (:contexts git-extracted)}
+                              (cond-> {:files (:files git-extracted)
+                                       :contexts (:contexts git-extracted)
+                                       :changed-lines (:changed-lines git-extracted)}
+                                (some? (:all-files git-extracted))
+                                (assoc :all-files (:all-files git-extracted)))
                               fs-extracted))
            clojure-facts (when (and base-extracted
                                     (facts/clojure-capabilities? capabilities))
-                           (let [clj-files (facts/select-clojure-files (:rules resolved)
-                                                                       (:files base-extracted))]
+                           (let [source-files (or (:all-files base-extracted)
+                                                  (:files base-extracted))
+                                 plugin-wants-clj? (boolean
+                                                    (some #(facts/clojure-capabilities? (:capabilities %))
+                                                          resolved-plugins))
+                                 clj-files (if (or needs-graph? plugin-wants-clj?)
+                                             (->> source-files
+                                                  (filter #(facts/clojure-file? (:path %)))
+                                                  vec)
+                                             (facts/select-clojure-files (:rules resolved)
+                                                                         source-files))]
                              (clj-extractor/extract-clojure-facts
                               (cond-> {:files clj-files
                                        :root root}
@@ -313,16 +410,22 @@
                             extract-fn
                             (constantly (cond-> base-extracted
                                           (some? clojure-facts) (assoc :clojure clojure-facts))))
-           setup (when-not (or ai-config ai-handler)
+           needs-ai? (or (rules-need-model? resolved)
+                         (some? (:provider opts))
+                         (some? (:mock-responses opts))
+                         (some? (:api-key opts))
+                         (some? (:http-post-fn opts)))
+           setup (when (and (not (or ai-config ai-handler)) needs-ai?)
                    (build-ai-setup resolved opts))
            eff-ai-config (or ai-config (:ai-config setup))
            eff-provider (or (:provider setup) (:provider eff-ai-config) :custom)
            eff-model (or (:model setup) (get-in eff-ai-config [:provider-options :model]))
            eff-budget-fn (or budget-fn (:budget-fn setup) decisions/check-budget)
-           eff-cache-bthread (resolve-cache-bthread resolved
-                                                    (assoc opts :root root)
-                                                    eff-provider
-                                                    eff-model)
+           eff-cache-bthread (when (or needs-ai? (:cache-bthread opts))
+                               (resolve-cache-bthread resolved
+                                                      (assoc opts :root root)
+                                                      eff-provider
+                                                      eff-model))
            result (engine/run! (cond-> {:config resolved
                                         :root root
                                         :dry-run? dry-run?
@@ -331,10 +434,13 @@
                                         :budget-fn eff-budget-fn
                                         :format-fn format-fn
                                         :kill-after kill-after}
-                                 eff-git-scope (assoc :git-scope eff-git-scope)
-                                 eff-ai-config (assoc :ai-config eff-ai-config)
-                                 ai-handler (assoc :ai-handler ai-handler)
-                                 eff-cache-bthread (assoc :cache-bthread eff-cache-bthread)))]
+                                 eff-git-scope     (assoc :git-scope eff-git-scope)
+                                 eff-ai-config     (assoc :ai-config eff-ai-config)
+                                 ai-handler        (assoc :ai-handler ai-handler)
+                                 eff-cache-bthread (assoc :cache-bthread eff-cache-bthread)
+                                 (seq resolved-plugins) (assoc :plugins resolved-plugins)
+                                 eff-policy-fn     (assoc :policy-fn eff-policy-fn)
+                                 (some? eff-policy-cfg) (assoc :policy-config eff-policy-cfg)))]
        (cond-> {:verdict (get-in result [:policy-result :verdict])
                 :exit-code (get-in result [:policy-result :exit-code])
                 :format fmt

@@ -181,3 +181,51 @@
                (catch clojure.lang.ExceptionInfo e e))]
       (is (some? ex))
       (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+(deftest deterministic-and-graph-trace-report-test
+  (testing "Terminal, Markdown, EDN, and JSON reports render deterministic evidence and transitive graph traces"
+    (let [pr-res {:verdict :fail
+                  :exit-code 1
+                  :strict? false
+                  :counts {:fail 2 :warn 0 :errors 0 :evaluated 3 :cached 0 :skipped 0}
+                  :findings [{:rule-id :domain-encapsulation
+                              :question-id nil
+                              :check-type :module-encapsulation
+                              :target {:path "src/app/domain/ledger/core.clj"
+                                       :scope :file
+                                       :symbol "app.domain.ledger.core"
+                                       :location {:line 4 :col 14}}
+                              :severity :fail
+                              :evidence {:from "app.domain.ledger.core"
+                                         :to "app.domain.billing.internal"
+                                         :module "billing"}
+                              :message "Private module import."}
+                             {:rule-id :domain-no-db
+                              :question-id nil
+                              :graph-rule? true
+                              :target {:path "src/app/domain/orders.clj"
+                                       :scope :file
+                                       :symbol "app.domain.orders"
+                                       :location {:line 2 :col 14}}
+                              :severity :fail
+                              :trace ["app.domain.orders" "app.service.billing" "app.infra.db"]
+                              :answers {:db {:type :noul :noul 0.94}}
+                              :leaf {:path "src/app/infra/db.clj" :severity :fail}
+                              :message "Transitive DB dependency."}]
+                  :errors []
+                  :evaluated-units []
+                  :skipped-units []}
+          term (report/format-terminal pr-res)
+          md (report/format-markdown pr-res)
+          edn-data (edn/read-string (report/format-edn pr-res))
+          json-data (json/read-str (report/format-json pr-res))]
+      (is (str/includes? term "(:domain-encapsulation / :module-encapsulation)"))
+      (is (str/includes? term "Evidence:"))
+      (is (str/includes? term "(:domain-no-db / :graph)"))
+      (is (str/includes? term "Trace: app.domain.orders -> app.service.billing -> app.infra.db"))
+      (is (str/includes? md "Trace: app.domain.orders -> app.service.billing -> app.infra.db"))
+      (is (str/includes? md ":domain-encapsulation / :module-encapsulation"))
+      (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"]
+             (get-in edn-data [:findings 1 :trace])))
+      (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"]
+             (get-in json-data [:findings 1 :trace]))))))

@@ -1,6 +1,6 @@
 # Solon TODO
 
-Remaining planned work beyond the shipped file- and symbol-scoped engine (declarative `solon.edn` config, `:catalogs`, external `:contexts`, gitignore selectors, `:file`/`:public-fn`/`:fn`/`:docstring` scopes, `clj-kondo` + `edamame` Clojure extractor, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine, `pavlov-ai` integration, line-shift-stable SHA-256 disk cache, file-level Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters with `file:line:col (symbol)` locations, CLI, `api.clj` (`check!` + `evaluate!`), `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
+Remaining planned work beyond the shipped file-, symbol-, and graph-scoped engine (declarative `solon.edn` config, `:catalogs`, external `:contexts`, gitignore selectors, `:file`/`:public-fn`/`:fn`/`:docstring` scopes, `clj-kondo` + `edamame` Clojure extractor, deterministic rules (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`), hybrid transitive require/call-graph rules, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine with custom bthread `:plugins` and custom `:policy` routers, `pavlov-ai` integration, line-shift-stable SHA-256 disk cache, hunk-filtered and graph-context-aware Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters with `file:line:col (symbol)` locations and dependency traces, CLI, `api.clj` (`check!` + `evaluate!`), `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
 
 ## Settled Decisions
 
@@ -43,11 +43,11 @@ Remaining planned work beyond the shipped file- and symbol-scoped engine (declar
 
 ## Milestone 5 — Deterministic Rules, Transitive Graph Rules & Plugin Seam
 
-- [ ] Implement deterministic rules (e.g., module encapsulation: `domain/*/**` private to `domain/*`, require boundary enforcement)
-- [ ] Implement hybrid transitive graph rules (classify direct DB/I/O via decision model, propagate reachability deterministically through the require/call graph)
-- [ ] Extend Git diff/PR mode (`host/git.clj` + engine) with hunk-level diff filtering for symbol scopes and surrounding graph context loading when graph rules are active
-- [ ] Expose custom Pavlov bthread plugins and custom policy routers in `solon.edn`
-- [ ] **Verify:** Integration tests + Pavlov model-checking tests confirming custom bthreads compose and short-circuit cleanly with declarative rules
+- [x] Implement deterministic rules (e.g., module encapsulation: `domain/*/**` private to `domain/*`, require boundary enforcement, forbidden var usages)
+- [x] Implement hybrid transitive graph rules (classify direct DB/I/O via decision model, propagate reachability deterministically through the require/call graph with concrete shortest-path traces)
+- [x] Extend Git diff/PR mode (`host/git.clj` + engine) with hunk-level diff filtering for symbol scopes and surrounding graph context loading when graph rules are active
+- [x] Expose custom Pavlov bthread plugins (`:plugins`) and custom policy routers (`:policy`) in `solon.edn` and `api/check!`
+- [x] **Verify:** Integration tests + Pavlov model-checking tests confirming custom bthreads compose and short-circuit cleanly with declarative rules
 
 ---
 

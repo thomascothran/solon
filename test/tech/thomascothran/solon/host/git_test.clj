@@ -571,3 +571,135 @@
                                   "--dry-run"])]
                 (is (= 2 exit-code))
                 (is (str/includes? err "docs/domains/stocking.md"))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Milestone 5: Hunk-Level Diff Filtering & Surrounding Graph Context Loading
+;; ---------------------------------------------------------------------------
+
+(deftest parse-unified-diff-hunks-test
+  (testing "Parses single-line, multi-line, multi-hunk, pure-deletion, and deleted-file diffs"
+    (let [diff (str/join "\n"
+                         ["diff --git a/src/a.clj b/src/a.clj"
+                          "--- a/src/a.clj"
+                          "+++ b/src/a.clj"
+                          "@@ -4,0 +5 @@ (defn alpha)"
+                          "+  :added"
+                          "@@ -12,2 +13,4 @@ (defn beta)"
+                          "+  :line1"
+                          "@@ -25,3 +28,0 @@ (defn gamma)"
+                          "-  :deleted"
+                          "diff --git a/src/removed.clj b/src/removed.clj"
+                          "--- a/src/removed.clj"
+                          "+++ /dev/null"
+                          "@@ -1,5 +0,0 @@"
+                          "-gone"])
+          parsed (host-git/parse-unified-diff-hunks diff)]
+      (is (= {"src/a.clj" [[5 5] [13 16] [28 28]]}
+             parsed)))))
+
+(deftest git-hunk-level-symbol-filtering-test
+  (with-temp-dir "solon-m5-hunks-"
+    (fn [repo]
+      (init-repo! repo)
+      (write-file! repo "src/app/multi.clj"
+                   (str "(ns app.multi)\n\n"
+                        "(defn alpha\n  \"Alpha doc.\"\n  [x]\n  (inc x))\n\n"
+                        "(defn beta\n  \"Beta doc.\"\n  [x]\n  (+ x 2))\n\n"
+                        "(defn gamma\n  \"Gamma doc.\"\n  [x]\n  (* x 3))\n"))
+      (commit-all! repo "Initial multi-fn file")
+
+      ;; Edit ONLY beta (lines 8-11); alpha and gamma remain untouched
+      (write-file! repo "src/app/multi.clj"
+                   (str "(ns app.multi)\n\n"
+                        "(defn alpha\n  \"Alpha doc.\"\n  [x]\n  (inc x))\n\n"
+                        "(defn beta\n  \"Beta updated doc.\"\n  [x]\n  (+ x 20))\n\n"
+                        "(defn gamma\n  \"Gamma doc.\"\n  [x]\n  (* x 3))\n"))
+      (commit-all! repo "Edit only beta")
+
+      (let [evaluated-syms (atom [])
+            cfg {:rules [{:id :fn-review
+                          :scope :public-fn
+                          :files ["src/**/*.clj"]
+                          :questions {:ok {:type :noul :ask "Ok?" :fail [:< 0.50]}}}
+                         {:id :doc-review
+                          :scope :docstring
+                          :files ["src/**/*.clj"]
+                          :questions {:ok {:type :noul :ask "Good doc?" :fail [:< 0.50]}}}]}
+            res (api/check! {:root repo
+                             :config cfg
+                             :commit "HEAD"
+                             :provider :mock
+                             :mock-responses (fn [{:keys [rule-id target]}]
+                                               (swap! evaluated-syms conj [rule-id (:symbol target)])
+                                               {:ok {:noul 0.95}})})]
+        (is (= :pass (:verdict res)))
+        (is (= #{[:fn-review "app.multi/beta"]
+                 [:doc-review "app.multi/beta"]}
+               (set @evaluated-syms))
+            "Hunk-level diff filtering must only evaluate beta, skipping untouched alpha and gamma")))))
+
+(deftest git-surrounding-graph-context-loading-test
+  (with-temp-dir "solon-m5-graph-"
+    (fn [repo]
+      (init-repo! repo)
+      ;; Commit 1: clean 3-layer chain + clean billing/ledger modules
+      (write-file! repo "src/app/domain/orders.clj"
+                   "(ns app.domain.orders\n  (:require [app.service.billing :as billing]))\n(defn place [] (billing/charge))\n")
+      (write-file! repo "src/app/domain/catalog.clj"
+                   "(ns app.domain.catalog)\n(defn list-items [] [:a :b])\n")
+      (write-file! repo "src/app/service/billing.clj"
+                   "(ns app.service.billing\n  (:require [app.infra.db :as db]))\n(defn charge [] (db/run))\n")
+      (write-file! repo "src/app/infra/db.clj"
+                   "(ns app.infra.db)\n(defn run [] :pure-in-memory)\n")
+      (write-file! repo "src/app/domain/billing/internal.clj"
+                   "(ns app.domain.billing.internal)\n(defn secret [] :shh)\n")
+      (write-file! repo "src/app/domain/ledger/core.clj"
+                   "(ns app.domain.ledger.core)\n(defn post [] :ok)\n")
+      (commit-all! repo "Initial clean repo")
+
+      ;; Commit 2: edit ONLY downstream infra/db.clj to add DB I/O
+      (write-file! repo "src/app/infra/db.clj"
+                   "(ns app.infra.db)\n(defn run [] [:jdbc/execute \"INSERT ...\"])\n")
+      (let [c-db (commit-all! repo "Add DB call in infra/db")]
+        (testing "Hybrid graph rule in --commit mode loads surrounding graph and catches upstream domain/orders.clj"
+          (let [evaluated-paths (atom #{})
+                cfg {:rules [{:id :domain-no-db
+                              :files ["src/**/domain/**/*.clj"]
+                              :graph {:edges :require}
+                              :questions {:db {:type :noul :ask "Direct DB I/O?" :fail [:>= 0.80]}}}]}
+                res (api/check! {:root repo
+                                 :config cfg
+                                 :commit c-db
+                                 :provider :mock
+                                 :mock-responses (fn [{:keys [target]}]
+                                                   (swap! evaluated-paths conj (:path target))
+                                                   (if (= "src/app/infra/db.clj" (:path target))
+                                                     {:db {:noul 0.97}}
+                                                     {:db {:noul 0.02}}))})]
+            (is (= :fail (:verdict res)))
+            ;; Unrelated domain/catalog.clj was NOT even evaluated!
+            (is (not (contains? @evaluated-paths "src/app/domain/catalog.clj")))
+            (let [findings (get-in res [:policy-result :findings])]
+              (is (= 1 (count findings)))
+              (is (= "src/app/domain/orders.clj" (get-in (first findings) [:target :path])))
+              (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"]
+                     (:trace (first findings))))))))
+
+      ;; Commit 3: edit ONLY domain/ledger/core.clj to import billing/internal.clj
+      (write-file! repo "src/app/domain/ledger/core.clj"
+                   "(ns app.domain.ledger.core\n  (:require [app.domain.billing.internal :as b]))\n(defn post [] (b/secret))\n")
+      (let [c-encap (commit-all! repo "Leak billing internal into ledger")]
+        (testing "Deterministic :module-encapsulation in --commit mode resolves target module from full snapshot"
+          (let [cfg {:rules [{:id :encap
+                              :files ["src/**/*.clj"]
+                              :check {:type :module-encapsulation
+                                      :module-pattern "src/**/domain/*"}}]}
+                res (api/check! {:root repo
+                                 :config cfg
+                                 :commit c-encap})]
+            (is (= :fail (:verdict res)))
+            (is (= 1 (count (get-in res [:policy-result :findings]))))
+            (is (= "src/app/domain/ledger/core.clj"
+                   (get-in res [:policy-result :findings 0 :target :path])))
+            (is (= "billing"
+                   (get-in res [:policy-result :findings 0 :evidence :module])))))))))

@@ -14,9 +14,11 @@
                    [tech.thomascothran.solon.core.policy-test]
                    [tech.thomascothran.solon.core.decisions-test]
                    [tech.thomascothran.solon.core.facts-test]
+                   [tech.thomascothran.solon.core.rules-test]
                    [tech.thomascothran.solon.core.engine-test]
                    [tech.thomascothran.solon.core.engine.declarative-unit-test]
                    [tech.thomascothran.solon.core.engine.adapters-test]
+                   [tech.thomascothran.solon.core.engine.plugins-and-graph-test]
                    [tech.thomascothran.solon.core.report-test]
                    [tech.thomascothran.solon.cache.fs-test]
                    [tech.thomascothran.solon.host.credentials-test]
@@ -31,9 +33,11 @@
                                      'tech.thomascothran.solon.core.policy-test
                                      'tech.thomascothran.solon.core.decisions-test
                                      'tech.thomascothran.solon.core.facts-test
+                                     'tech.thomascothran.solon.core.rules-test
                                      'tech.thomascothran.solon.core.engine-test
                                      'tech.thomascothran.solon.core.engine.declarative-unit-test
                                      'tech.thomascothran.solon.core.engine.adapters-test
+                                     'tech.thomascothran.solon.core.engine.plugins-and-graph-test
                                      'tech.thomascothran.solon.core.report-test
                                      'tech.thomascothran.solon.cache.fs-test
                                      'tech.thomascothran.solon.host.credentials-test

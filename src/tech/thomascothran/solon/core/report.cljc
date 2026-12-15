@@ -65,7 +65,9 @@
                 (get-in f [:target :location :col] 0)
                 (get-in f [:target :symbol] "")
                 (str (:rule-id f))
-                (str (:question-id f))])
+                (str (:question-id f))
+                (str/join "->" (:trace f))
+                (str (:message f))])
              findings)))
 
 (defn- sort-errors
@@ -166,19 +168,45 @@
               :skipped-units (sort-units skipped-units)}
        effective-git-scope (assoc :git-scope effective-git-scope)))))
 
+(defn- format-finding-id-label
+  [{:keys [rule-id question-id check-type graph-rule?]}]
+  (cond
+    question-id (str rule-id " / " question-id)
+    check-type  (str rule-id " / " check-type)
+    graph-rule? (str rule-id " / :graph")
+    :else       (str rule-id " / :verdict")))
+
+(defn- format-finding-detail-terminal
+  [{:keys [answer answers predicate trace evidence]}]
+  (cond
+    (seq trace)
+    (str "Trace: " (str/join " -> " trace)
+         (when (seq answers)
+           (str " | Leaf answers: " (format-answers-map answers))))
+
+    answer
+    (str "Answer: " (format-answer answer) " | Gate: " (pr-str predicate))
+
+    (seq answers)
+    (str "Answers: " (format-answers-map answers) " | Gate: " (pr-str predicate))
+
+    (map? evidence)
+    (str "Evidence: " (pr-str evidence))
+
+    (some? predicate)
+    (str "Gate: " (pr-str predicate))
+
+    :else nil))
+
 (defn- format-finding
-  [{:keys [severity target rule-id question-id message answer answers predicate]}]
+  [{:keys [severity target message] :as finding}]
   (let [tag (str "[" (str/upper-case (name severity)) "]")
         loc (format-target-location target)
-        id-label (if question-id
-                   (str rule-id " / " question-id)
-                   (str rule-id " / :verdict"))
-        detail (if answer
-                 (str "Answer: " (format-answer answer) " | Gate: " (pr-str predicate))
-                 (str "Answers: " (format-answers-map answers) " | Gate: " (pr-str predicate)))]
-    (str tag " " loc " (" id-label ")\n"
-         "  " message "\n"
-         "  " detail)))
+        id-label (format-finding-id-label finding)
+        detail (format-finding-detail-terminal finding)]
+    (cond-> (str tag " " loc " (" id-label ")\n"
+                 "  " message)
+      detail (str "\n  " detail))))
 
 (defn- format-error
   [{:keys [type target rule-id message]}]
@@ -238,16 +266,34 @@
       (str "`" (md-escape-cell path+loc) "` (`" (md-escape-cell sym) "`)")
       (str "`" (md-escape-cell path+loc) "`"))))
 
+(defn- format-finding-detail-md
+  [{:keys [answer answers predicate trace evidence]}]
+  (cond
+    (seq trace)
+    (str "Trace: " (str/join " -> " trace)
+         (when (seq answers)
+           (str " (" (format-answers-map answers) ")")))
+
+    answer
+    (str (format-answer answer) " (gate `" (pr-str predicate) "`)")
+
+    (seq answers)
+    (str (format-answers-map answers) " (gate `" (pr-str predicate) "`)")
+
+    (map? evidence)
+    (str "`" (pr-str evidence) "`")
+
+    (some? predicate)
+    (str "gate `" (pr-str predicate) "`")
+
+    :else "—"))
+
 (defn- format-md-finding-row
-  [{:keys [severity target rule-id question-id message answer answers predicate]}]
+  [{:keys [severity target message] :as finding}]
   (let [sev (str "**" (str/upper-case (name severity)) "**")
         loc (format-md-target-location target)
-        rule-col (str "`" (md-escape-cell (if question-id
-                                             (str rule-id " / " question-id)
-                                             (str rule-id " / :verdict"))) "`")
-        detail (if answer
-                 (str (format-answer answer) " (gate `" (pr-str predicate) "`)")
-                 (str (format-answers-map answers) " (gate `" (pr-str predicate) "`)"))]
+        rule-col (str "`" (md-escape-cell (format-finding-id-label finding)) "`")
+        detail (format-finding-detail-md finding)]
     (str "| " sev
          " | " loc
          " | " rule-col

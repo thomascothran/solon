@@ -9,6 +9,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.selector :as selector]
             [tech.thomascothran.solon.host.fs :as host-fs])
   (:import [java.io ByteArrayOutputStream File IOException InputStream]
@@ -342,6 +343,7 @@
           tracked (parse-nul-paths diff-out)
           untracked (list-untracked-files repo-root)]
       {:repo-paths (vec (distinct (concat tracked untracked)))
+       :untracked-paths (set untracked)
        :target-sha nil
        :git-scope (assoc scope :resolved-ref ref-sha)})
 
@@ -379,6 +381,7 @@
           tracked (parse-nul-paths diff-out)
           untracked (list-untracked-files repo-root)]
       {:repo-paths (vec (distinct (concat tracked untracked)))
+       :untracked-paths (set untracked)
        :target-sha nil
        :git-scope (assoc scope
                          :resolved-base base-sha
@@ -403,6 +406,7 @@
           tracked (parse-nul-paths diff-out)
           untracked (list-untracked-files repo-root)]
       {:repo-paths (vec (distinct (concat tracked untracked)))
+       :untracked-paths (set untracked)
        :target-sha nil
        :git-scope (cond-> scope
                     head-sha (assoc :resolved-head head-sha))})
@@ -531,18 +535,131 @@
                                        :spec spec})))]))
             context-specs))))
 
+(defn parse-unified-diff-hunks
+  "Parse unified diff (-U0) text into {repo-rel-path -> [[start-line end-line] ...]}.
+   Pure deletions (+start,0) map to [(max 1 start) (max 1 start)] so enclosing
+   symbols are treated as modified."
+  [diff-text]
+  (if (or (nil? diff-text) (str/blank? diff-text))
+    {}
+    (loop [lines (str/split-lines diff-text)
+           cur-path nil
+           acc {}]
+      (if-not (seq lines)
+        acc
+        (let [line (first lines)
+              more (next lines)]
+          (cond
+            (str/starts-with? line "+++ /dev/null")
+            (recur more nil acc)
+
+            (str/starts-with? line "+++ b/")
+            (let [p (selector/normalize-path (subs line 6))]
+              (recur more p (update acc p #(or % []))))
+
+            (and cur-path (str/starts-with? line "@@ "))
+            (if-let [[_ start-s cnt-s] (re-find #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@" line)]
+              (let [start (parse-long start-s)
+                    cnt (if cnt-s (parse-long cnt-s) 1)
+                    rng (if (zero? cnt)
+                          [(max 1 start) (max 1 start)]
+                          [start (+ start cnt -1)])]
+                (recur more cur-path (update acc cur-path (fnil conj []) rng)))
+              (recur more cur-path acc))
+
+            :else
+            (recur more cur-path acc)))))))
+
+(defn- resolve-changed-lines-by-repo-path
+  [repo-root scope git-scope untracked-paths]
+  (let [diff-args
+        (case (:mode scope)
+          :commit
+          ["-c" "diff.relative=false"
+           "-c" "core.quotepath=false"
+           "diff-tree" "--no-commit-id" "-p" "-U0"
+           "-r" "-m" "--first-parent" "--root"
+           "--diff-filter=ACMR" (:resolved-ref git-scope)]
+
+          :diff-range
+          (let [diff-base (or (:merge-base git-scope) (:resolved-from git-scope))]
+            ["-c" "diff.relative=false"
+             "-c" "core.quotepath=false"
+             "diff" "-U0" "--ignore-submodules=all"
+             "--diff-filter=ACMR" diff-base (:resolved-to git-scope)])
+
+          :diff-working
+          ["-c" "diff.relative=false"
+           "-c" "core.quotepath=false"
+           "diff" "-U0" "--ignore-submodules=all"
+           "--diff-filter=ACMR" (:resolved-ref git-scope)]
+
+          :base
+          ["-c" "diff.relative=false"
+           "-c" "core.quotepath=false"
+           "diff" "-U0" "--ignore-submodules=all"
+           "--diff-filter=ACMR" (:merge-base git-scope) (:resolved-head git-scope)]
+
+          :base-working
+          ["-c" "diff.relative=false"
+           "-c" "core.quotepath=false"
+           "diff" "-U0" "--ignore-submodules=all"
+           "--diff-filter=ACMR" (:merge-base git-scope)]
+
+          :working
+          (if-let [head-sha (:resolved-head git-scope)]
+            ["-c" "diff.relative=false"
+             "-c" "core.quotepath=false"
+             "diff" "-U0" "--ignore-submodules=all"
+             "--diff-filter=ACMR" head-sha]
+            ["-c" "diff.relative=false"
+             "-c" "core.quotepath=false"
+             "diff" "--cached" "-U0" "--ignore-submodules=all"
+             "--diff-filter=ACMR"])
+
+          :staged
+          ["-c" "diff.relative=false"
+           "-c" "core.quotepath=false"
+           "diff" "--cached" "-U0" "--ignore-submodules=all"
+           "--diff-filter=ACMR"])
+        diff-out (run-git! repo-root diff-args "Failed to compute Git diff hunks")
+        parsed (parse-unified-diff-hunks diff-out)]
+    (reduce (fn [acc p]
+              (assoc acc (selector/normalize-path p) :all))
+            parsed
+            (or untracked-paths #{}))))
+
+(defn- read-source-file-content
+  [{:keys [repo-root source target-sha]} repo-rel]
+  (case source
+    :working-tree
+    (let [full-path (fs/path repo-root repo-rel)]
+      (when (fs/regular-file? full-path)
+        (slurp (str full-path))))
+
+    :git-object
+    (read-git-blob repo-root (str target-sha ":" repo-rel) {:optional? true})
+
+    :index
+    (read-git-blob repo-root (str ":" repo-rel) {:optional? true})))
+
 (defn extract-git-file-facts
   "Resolve affected non-deleted files for a validated Git scope, filter them by
-   --root, .gitignore, and solon.edn :ignore, and read their contents (plus any
-   declared :context-specs) from the target Git object, Git index, or working tree.
+   --root, .gitignore, and solon.edn :ignore, compute hunk-level :changed-lines,
+   and read their contents (plus any declared :context-specs and, when
+   :load-graph-context? is true, all surrounding Clojure files from the same
+   Git snapshot) from the target Git object, Git index, or working tree.
 
-   Returns {:git-scope <metadata-map> :files [{:path root-rel :content string} ...]
+   Returns {:git-scope <metadata-map>
+            :files [{:path root-rel :content string} ...]
+            :changed-lines {root-rel -> :all | [[start end] ...]}
+            :all-files [{:path root-rel :content string} ...] (when :load-graph-context?)
             :contexts {spec -> resolved-value}}."
-  [{:keys [root ignore scope context-specs]}]
+  [{:keys [root ignore scope context-specs load-graph-context?]}]
   (let [root-path (fs/canonicalize root)
         repo-root (resolve-repo-root root-path)
         root-prefix (compute-root-prefix repo-root root-path)
-        {:keys [repo-paths target-sha git-scope]} (resolve-affected-paths repo-root scope)
+        {:keys [repo-paths untracked-paths target-sha git-scope]} (resolve-affected-paths repo-root scope)
         source (:source git-scope)
         repo-gitignore (when-not (empty? root-prefix)
                          (selector/compile-patterns
@@ -567,32 +684,51 @@
                                   :root-rel root-rel}))))
                      (sort-by :root-rel)
                      vec)
+        hunks-by-repo (if (seq entries)
+                        (resolve-changed-lines-by-repo-path repo-root scope git-scope untracked-paths)
+                        {})
+        source-ctx {:root-path root-path
+                    :repo-root repo-root
+                    :root-prefix root-prefix
+                    :ignore ignore
+                    :source source
+                    :target-sha target-sha
+                    :repo-gitignore repo-gitignore
+                    :root-ignores root-ignores}
         files (->> entries
                    (keep (fn [{:keys [repo-rel root-rel]}]
-                           (case source
-                             :working-tree
-                             (let [full-path (fs/path repo-root repo-rel)]
-                               (when (fs/regular-file? full-path)
-                                 {:path root-rel
-                                  :content (slurp (str full-path))}))
-
-                             :git-object
+                           (when-some [content (read-source-file-content source-ctx repo-rel)]
                              {:path root-rel
-                              :content (read-git-blob repo-root (str target-sha ":" repo-rel) {})}
-
-                             :index
-                             {:path root-rel
-                              :content (read-git-blob repo-root (str ":" repo-rel) {})})))
+                              :content content})))
                    vec)
-        contexts (resolve-git-contexts {:root-path root-path
-                                        :repo-root repo-root
-                                        :root-prefix root-prefix
-                                        :ignore ignore
-                                        :source source
-                                        :target-sha target-sha
-                                        :repo-gitignore repo-gitignore
-                                        :root-ignores root-ignores}
-                                       context-specs)]
-    {:git-scope (assoc git-scope :affected-files (count files))
-     :files files
-     :contexts contexts}))
+        files-by-root-rel (into {} (map (fn [f] [(:path f) (:content f)])) files)
+        changed-lines (into {}
+                            (keep (fn [{:keys [repo-rel root-rel]}]
+                                    (when (contains? files-by-root-rel root-rel)
+                                      (let [h (get hunks-by-repo (selector/normalize-path repo-rel))]
+                                        [root-rel (if (or (= :all h) (empty? h))
+                                                    :all
+                                                    h)]))))
+                            entries)
+        all-files (when load-graph-context?
+                    (let [all-rel-paths (->> (list-source-files source-ctx)
+                                             (filter facts/clojure-file?)
+                                             (concat (map :path files))
+                                             distinct
+                                             sort)]
+                      (->> all-rel-paths
+                           (keep (fn [root-rel]
+                                   (if (contains? files-by-root-rel root-rel)
+                                     {:path root-rel
+                                      :content (get files-by-root-rel root-rel)}
+                                     (let [repo-rel (root-rel->repo-rel root-prefix root-rel)]
+                                       (when-some [content (read-source-file-content source-ctx repo-rel)]
+                                         {:path root-rel
+                                          :content content})))))
+                           vec)))
+        contexts (resolve-git-contexts source-ctx context-specs)]
+    (cond-> {:git-scope (assoc git-scope :affected-files (count files))
+             :files files
+             :changed-lines changed-lines
+             :contexts contexts}
+      (some? all-files) (assoc :all-files all-files))))

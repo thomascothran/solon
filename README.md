@@ -146,6 +146,69 @@ Decision models receive structured `:state` (`{:target {:path ... :scope ... :co
 - Globbed `:files [...]` contexts resolve to a map keyed by normalized repo-relative path (e.g. `"docs/domains/billing.md"`).
 - Context files are loaded from the **same source** as target code (`--commit`, `--base`, `--diff`, `--staged`, or working tree), included in the SHA-256 disk cache key (editing a doc invalidates only rules that attach it), and fail closed (exit `2`) if missing, empty, or outside `--root`.
 
+### Deterministic & Hybrid Transitive Graph Rules
+
+Solon supports pure **deterministic rules** (zero decision-model calls, no API key required) alongside **hybrid transitive graph rules** that classify direct leaves with a decision model and propagate reachability deterministically through the Clojure require or call graph:
+
+```clojure
+{:rules
+ [;; 1. Deterministic module encapsulation (domain/*/** private to domain/*)
+  {:id :domain-encapsulation
+   :files ["src/**/*.clj"]
+   :check {:type :module-encapsulation
+           :module-pattern "src/**/domain/*"
+           :public ["api.clj"]          ;; optional public files inside module dir; sibling <mod>.clj facade allowed by default
+           :allow-from ["test/**/*.clj"]}
+   :message "Internal namespaces under domain/<module>/** are private to that module."}
+
+  ;; 2. Deterministic require boundary enforcement (:forbid-ns / :forbid-files + :allow-* overrides)
+  {:id :domain-no-infra
+   :files ["src/**/domain/**/*.clj"]
+   :severity :fail
+   :check {:type :forbid-requires
+           :forbid-ns ["**.infra.**" "next.jdbc.**"]
+           :allow-ns ["app.infra.protocol"]}}
+
+  ;; 3. Deterministic forbidden var usages
+  {:id :no-eval
+   :files ["src/**/*.clj"]
+   :check {:type :forbid-var-usages
+           :forbid ["clojure.core/eval" "clojure.core/with-redefs"]}}
+
+  ;; 4. Hybrid transitive graph rule (require graph or symbol-level :call graph)
+  {:id :domain-no-db-io
+   :files ["src/**/domain/**/*.clj"]
+   :graph {:edges :require} ;; or :call with :scope :public-fn / :fn
+   :questions {:does-db {:type :noul
+                         :ask "Does this code perform direct DB/I/O?"
+                         :fail [:>= 0.80]}}
+   :message "Domain namespaces may not transitively reach DB/I/O."}]}
+```
+
+- **Deterministic rules** require no provider or API key and report exact `path:line:col (symbol)` violation sites.
+- **Hybrid transitive graph rules** evaluate each distinct reachable leaf at most once (reusing cache + budget checks), suppress raw leaf classifications on non-root files, and emit concrete shortest-path dependency traces (e.g. `Trace: app.domain.orders -> app.service.billing -> app.infra.db`) on affected roots.
+
+### Custom Pavlov Plugins & Policy Routers
+
+Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:
+
+```clojure
+{:plugins [{:id :short-circuit-guard
+            :bthread my.app.solon-plugins/make-guard-bthread
+            :config {:max-calls 10}}
+           {:id :custom-audit
+            :bthread my.app.solon-plugins/make-audit-bthread
+            :await? true
+            :capabilities #{:clojure/symbols}}]
+ :policy {:router my.app.solon-plugins/route-policy
+          :config {:max-warns 3}}
+ :rules [...]}
+```
+
+- Guard plugins (`:await? false`, default) run alongside declarative rules, may block `:solon/cache-lookup`/`:solon/evaluate-model` and short-circuit units cleanly via `:solon/unit-skipped`, and may emit ad-hoc `:solon/finding` / `:solon/error` events.
+- Awaited contributor plugins (`:await? true`) hold `:solon/units-settled` until they emit `:solon/plugin-completed` (or fail closed via `:solon/plugin-failed`).
+- Custom policy routers receive `[results opts]` (with `:default-route` and `:config`) and fail closed if they throw or return an invalid policy result.
+
 ### CLI
 
 Run Solon with Babashka (`bb solon`) or JVM Clojure (`clj -M:solon`):
@@ -205,6 +268,8 @@ bb solon --staged --strict
 
 - Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, `solon.edn :ignore`, and `--root` subdirectory scoping still apply.
 - Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
+- **Hunk-level symbol filtering:** In Git-scoped mode, symbol scopes (`:public-fn`, `:fn`, `:docstring`) automatically filter to definitions overlapping changed diff hunks rather than re-evaluating untouched functions in the same file.
+- **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure files from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.
 - Active Git scope metadata is included in terminal, Markdown, EDN, and JSON reports.
 
 ### Library API (Babashka / Clojure)

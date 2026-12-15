@@ -224,6 +224,109 @@ lsc-alpha universal
 
 ---
 
+## Deterministic Rules, Hybrid Transitive Graph Rules & Plugin Seam
+
+### Deterministic & Hybrid Transitive Graph Pipeline
+
+Deterministic rules (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`) run purely against normalized Clojure facts with zero decision-model calls. Hybrid transitive graph rules (`:graph {:edges :require | :call}`) combine cached/live decision-model leaf classification with deterministic BFS reachability propagation across the repository require or call graph. In Git diff/PR mode, symbol scopes filter to hunk-overlapping definitions while graph rules load the full surrounding Clojure graph from the same Git snapshot.
+
+```lsc
+lsc-alpha universal
+  title Deterministic and hybrid transitive graph evaluation
+  accDescr: Whenever a run starts with deterministic or hybrid graph rules, the host loads diff hunks and full surrounding graph files when graph capabilities are required, runs deterministic checks without model calls, classifies reachable leaf nodes through cache and decision models when not dry-run, and propagates taint deterministically to protected roots before policy routing.
+
+  actor caller as "Caller (CLI / API)"
+  participant engine as "Pavlov Engine"
+  participant host as "Host Adapter (FS / Git)"
+  participant extractor as "Clojure Extractor"
+  participant cache as "Eval Cache"
+  participant model as "Decision Model"
+  participant graph as "Graph Propagator"
+  participant policy as "Policy Router"
+
+  var engine.needs_graph: bool
+  var engine.dry_run: bool
+  var engine.has_leaves: bool
+  var engine.cache_hit: bool
+  var engine.budget_ok: bool
+
+  activation on caller ->> engine: run(target, config)
+
+  if engine: needs_graph
+    engine ->> host: load_diff_hunks_and_graph_context(target)
+    host ->> extractor: extract_clojure_graph(all_clojure_files)
+    extractor ->> engine: normalized_graph_and_hunks
+  else
+    engine ->> host: load_target_files_and_hunks(target)
+    host ->> engine: target_files_and_hunks
+  end
+
+  if engine: not dry_run and has_leaves
+    engine ->> cache: lookup(leaf_state_hash, rule_id, model_id)
+    cache ->> engine: cache_result
+
+    if engine: not cache_hit
+      if engine: budget_ok
+        engine ->> model: evaluate(leaf_state, typed_questions)
+        model ->> engine: leaf_probabilities
+        cold engine ->> cache: store(leaf_state_hash, leaf_probabilities)
+      end
+    end
+
+    engine ->> graph: propagate_reachability(tainted_leaves, edges)
+    graph ->> engine: transitive_findings_with_traces
+  end
+
+  engine ->> policy: route(deterministic_and_propagated_findings, errors)
+  policy ->> engine: policy_result
+  engine ->> caller: report(verdicts, exit_status)
+```
+
+#### Plain-Language Reading
+
+- Whenever a run starts with graph-capable rules active, the host must load changed hunk ranges alongside the full surrounding Clojure files from the same filesystem or Git source and extract the normalized namespace, require, definition, and call graph.
+- Pure deterministic rules evaluate directly from those normalized facts without touching the cache or decision model.
+- For hybrid transitive graph rules in non-dry-run mode, each distinct reachable leaf node must pass through cache lookup and (on a miss with valid budget) decision-model evaluation; once leaf units settle, the pure graph propagator deterministically traces shortest paths from protected roots to tainted leaves and emits findings carrying the concrete dependency trace.
+
+### Custom Pavlov Plugin & Policy Router Seam
+
+Custom Pavlov bthread plugins registered in `solon.edn` (`:plugins`) or programmatically (`:plugins`) run directly inside Solon's bprogram alongside declarative units. Plugins may observe events, contribute findings/errors (`:solon/finding`, `:solon/error`, or awaited `:solon/plugin-completed`), or short-circuit declarative units (by blocking `:solon/cache-lookup`/`:solon/evaluate-model` and requesting `:solon/unit-skipped`). Custom policy routers (`:policy` / `:policy-fn`) receive settled findings and errors on `:solon/route-policy` and fail closed on exceptions.
+
+```lsc
+lsc-alpha universal
+  title Custom Pavlov plugin composition and short-circuiting
+  accDescr: Whenever a run starts with custom Pavlov plugins and an optional custom policy router, plugins observe extracted facts, may short-circuit declarative units before model evaluation, and settle alongside declarative units before the policy router produces the final verdict.
+
+  participant orch as "Orchestrator"
+  participant plugin as "Custom Plugin Bthread"
+  participant unit as "Declarative Unit"
+  participant model as "Decision Model"
+  participant policy as "Policy Router"
+
+  var plugin.short_circuit: bool
+
+  activation on orch ->> plugin: facts_extracted(facts)
+
+  if plugin: short_circuit
+    plugin ->> unit: unit_skipped(unit_id, reason)
+  else
+    unit ->> model: evaluate_model(unit_id, input)
+    model ->> unit: model_evaluated(unit_id, answers)
+    unit ->> orch: unit_evaluated(unit_id, findings)
+  end
+
+  orch ->> policy: route_policy(findings, errors)
+  policy ->> orch: policy_routed(policy_result)
+```
+
+#### Plain-Language Reading
+
+- Whenever facts are extracted, registered custom plugin bthreads observe them concurrently with declarative units.
+- If a plugin decides to short-circuit a declarative unit, emitting `unit_skipped` terminates that unit cleanly without invoking the decision model or leaking hot states; otherwise the unit completes normal model evaluation.
+- Once all units and awaited plugins settle, the orchestrator sends all collected findings and errors to the configured (default or custom) policy router to produce the final verdict.
+
+---
+
 ## Open Design Areas (To Be Iterated)
 
 - **Configuration schema details** — Exact syntax for reusable catalogs, deterministic rule declarations, provider/cache configuration, and Phase 2 extra-context declarations.

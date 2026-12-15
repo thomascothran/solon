@@ -4,6 +4,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tech.thomascothran.pavlov.ai.json :as json]
+            [tech.thomascothran.pavlov.bthread]
             [tech.thomascothran.solon.api :as api]
             [tech.thomascothran.solon.host.credentials :as creds]))
 
@@ -549,4 +550,170 @@
             (is (some? err))
             (is (= :solon/missing-credentials (:type (ex-data err))))
             (is (= expected-msg (ex-message err)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Milestone 5 End-to-End Integration Tests (Deterministic, Hybrid Graph, Plugins)
+;; ---------------------------------------------------------------------------
+
+(defn sample-solon-edn-plugin
+  "Sample plugin referenced by qualified symbol from solon.edn."
+  [{:keys [id plugin-config]}]
+  (tech.thomascothran.pavlov.bthread/scenario
+   [{:wait-on #{:solon/facts-extracted} :hot true}
+    (fn [{:keys [event]}]
+      (let [paths (mapv :path (:files event))]
+        {:bid {:request #{{:type :solon/plugin-completed
+                           :plugin-id id
+                           :findings (if (seq paths)
+                                       [{:rule-id id
+                                         :target {:path (first paths) :scope :file}
+                                         :severity (or (:severity plugin-config) :warn)
+                                         :message (or (:message plugin-config) "Plugin audit finding")}]
+                                       [])}}
+               :hot true}}))]))
+
+(defn sample-solon-edn-policy
+  "Sample custom policy router referenced by qualified symbol from solon.edn."
+  [results {:keys [default-route config]}]
+  (let [base (default-route results {})]
+    (if (and (:promote-warn? config) (= :warn (:verdict base)))
+      (assoc base :verdict :fail :exit-code 1 :routed-by :sample-solon-edn-policy)
+      (assoc base :routed-by :sample-solon-edn-policy))))
+
+(deftest end-to-end-deterministic-rules-without-api-key-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-m5-det-"})]
+    (try
+      (let [write-f (fn [rel content]
+                      (let [p (fs/path tmp rel)]
+                        (fs/create-dirs (fs/parent p))
+                        (spit (str p) content)))]
+        (write-f "src/app/domain/billing.clj"
+                 "(ns app.domain.billing\n  (:require [app.domain.billing.internal :as internal]))\n(defn invoice [] (internal/calc))\n")
+        (write-f "src/app/domain/billing/internal.clj"
+                 "(ns app.domain.billing.internal)\n(defn calc [] 42)\n")
+        (write-f "src/app/domain/ledger/core.clj"
+                 "(ns app.domain.ledger.core\n  (:require [app.domain.billing :as billing]\n            [app.domain.billing.internal :as leak]))\n(defn post [] (+ (billing/invoice) (leak/calc) (eval 1)))\n")
+        (let [cfg {:rules [{:id :domain-encapsulation
+                            :files ["src/**/*.clj"]
+                            :check {:type :module-encapsulation
+                                    :module-pattern "src/**/domain/*"}
+                            :message "domain/*/** is private to its own domain module."}
+                           {:id :no-eval
+                            :files ["src/**/*.clj"]
+                            :check {:type :forbid-var-usages
+                                    :forbid ["clojure.core/eval"]}}]}
+              ;; Notice: NO :provider, NO :api-key, NO :mock-responses!
+              res (api/check! {:root (str tmp)
+                               :config cfg})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (let [findings (get-in res [:policy-result :findings])
+                by-rule (group-by :rule-id findings)]
+            (is (= 1 (count (:domain-encapsulation by-rule))))
+            (is (= "src/app/domain/ledger/core.clj"
+                   (get-in (first (:domain-encapsulation by-rule)) [:target :path])))
+            (is (= 3 (get-in (first (:domain-encapsulation by-rule)) [:target :location :line])))
+            (is (= 1 (count (:no-eval by-rule))))
+            (is (= "app.domain.ledger.core/post"
+                   (get-in (first (:no-eval by-rule)) [:target :symbol])))
+            (is (str/includes? (:report res) "domain-encapsulation / :module-encapsulation")))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest end-to-end-hybrid-transitive-graph-rules-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-m5-graph-"})]
+    (try
+      (let [write-f (fn [rel content]
+                      (let [p (fs/path tmp rel)]
+                        (fs/create-dirs (fs/parent p))
+                        (spit (str p) content)))]
+        (write-f "src/app/domain/orders.clj"
+                 "(ns app.domain.orders\n  (:require [app.service.billing :as billing]))\n\n(defn place-order [x]\n  (billing/charge x))\n\n(defn pure-total [xs]\n  (reduce + 0 xs))\n")
+        (write-f "src/app/service/billing.clj"
+                 "(ns app.service.billing\n  (:require [app.infra.db :as db]))\n\n(defn charge [x]\n  (db/insert! x))\n")
+        (write-f "src/app/infra/db.clj"
+                 "(ns app.infra.db)\n\n(defn insert! [x]\n  [:sql/insert x])\n")
+
+        (testing "Require-graph rule classifies leaves once and propagates shortest trace to domain root"
+          (let [cfg {:rules [{:id :domain-no-db
+                              :files ["src/**/domain/**/*.clj"]
+                              :graph {:edges :require}
+                              :questions {:does-db {:type :noul
+                                                    :ask "Does this file perform direct DB/I/O?"
+                                                    :fail [:>= 0.80]}}
+                              :message "Domain namespaces may not transitively reach DB/I/O."}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses {"src/app/infra/db.clj" {:does-db {:noul 0.96}}
+                                                  :default {:does-db {:noul 0.04}}}})]
+            (is (= :fail (:verdict res)))
+            (let [findings (get-in res [:policy-result :findings])]
+              ;; Only domain/orders.clj is flagged (NOT infra/db.clj directly!)
+              (is (= 1 (count findings)))
+              (is (= "src/app/domain/orders.clj" (get-in (first findings) [:target :path])))
+              (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"]
+                     (:trace (first findings))))
+              (is (str/includes? (:report res) "Trace: app.domain.orders -> app.service.billing -> app.infra.db")))))
+
+        (testing "Call-graph rule flags tainted function and spares pure sibling function"
+          (let [cfg {:rules [{:id :pure-domain-fns
+                              :files ["src/**/domain/**/*.clj"]
+                              :scope :public-fn
+                              :graph {:edges :call}
+                              :questions {:does-db {:type :noul
+                                                    :ask "Does this fn perform direct DB/I/O?"
+                                                    :fail [:>= 0.80]}}}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses {"app.infra.db/insert!" {:does-db {:noul 0.95}}
+                                                  :default {:does-db {:noul 0.03}}}})]
+            (is (= :fail (:verdict res)))
+            (let [findings (get-in res [:policy-result :findings])]
+              (is (= 1 (count findings)))
+              (is (= "app.domain.orders/place-order" (get-in (first findings) [:target :symbol])))
+              (is (= ["app.domain.orders/place-order"
+                      "app.service.billing/charge"
+                      "app.infra.db/insert!"]
+                     (:trace (first findings))))))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest end-to-end-solon-edn-plugins-and-policy-symbols-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-m5-plugins-"})]
+    (try
+      (let [src-file (fs/path tmp "src/app/a.clj")
+            cfg-file (fs/path tmp "solon.edn")]
+        (fs/create-dirs (fs/parent src-file))
+        (spit (str src-file) "(ns app.a)\n(defn ok [] 1)\n")
+        (spit (str cfg-file)
+              (pr-str {:plugins [{:id :custom-audit
+                                  :bthread 'tech.thomascothran.solon.api-test/sample-solon-edn-plugin
+                                  :await? true
+                                  :config {:severity :warn :message "Custom plugin warning"}}]
+                       :policy {:router 'tech.thomascothran.solon.api-test/sample-solon-edn-policy
+                                :config {:promote-warn? true}}
+                       :rules []}))
+        (let [res (api/check! {:root (str tmp) :config (str cfg-file)})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= :sample-solon-edn-policy (get-in res [:policy-result :routed-by])))
+          (is (= 1 (count (get-in res [:policy-result :findings]))))
+          (is (= :custom-audit (get-in res [:policy-result :findings 0 :rule-id]))))
+
+        (testing "Unresolvable plugin symbol fails closed with :solon/plugin-error"
+          (let [bad-cfg (fs/path tmp "bad-plugin.edn")]
+            (spit (str bad-cfg)
+                  (pr-str {:plugins [{:id :missing
+                                      :bthread 'no.such.namespace.here/make-plugin}]
+                           :rules []}))
+            (let [ex (try
+                       (api/check! {:root (str tmp) :config (str bad-cfg)})
+                       nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+              (is (some? ex))
+              (is (= :solon/plugin-error (:type (ex-data ex))))))))
+      (finally
+        (fs/delete-tree tmp)))))
 

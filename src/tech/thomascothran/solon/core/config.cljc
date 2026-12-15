@@ -8,6 +8,10 @@
 (def valid-question-types #{:noul :score :choice})
 (def valid-compare-ops #{:>= :> :<= :< := :!=})
 (def valid-logic-ops #{:and :or :not})
+(def valid-severities #{:warn :fail})
+(def valid-check-types #{:forbid-requires :module-encapsulation :forbid-var-usages})
+(def valid-graph-edges #{:require :call})
+(def valid-graph-propagate #{:all :fail-only})
 
 (def default-ignore [".git/**"])
 (def default-provider {:type :openrouter
@@ -431,77 +435,362 @@
                   {:question (assoc q :options options)
                    :errors pred-errs})))))))))
 
+(defn- non-empty-pattern-seq?
+  [x]
+  (and (sequential? x) (seq x) (every? non-blank-string? x)))
+
+(defn- optional-pattern-seq?
+  [x]
+  (or (nil? x) (and (sequential? x) (every? non-blank-string? x))))
+
+(defn- valid-callable-ref?
+  [x]
+  (or (qualified-symbol? x) (fn? x)))
+
+(defn- validate-deterministic-check
+  [check label]
+  (if-not (map? check)
+    {:errors [(str label " :check must be a map with :type in " (pr-str valid-check-types))]}
+    (let [ctype (:type check)]
+      (if-not (contains? valid-check-types ctype)
+        {:errors [(str label " :check :type must be one of " (pr-str valid-check-types))]}
+        (case ctype
+          :forbid-requires
+          (let [unknown (remove #{:type :forbid-ns :forbid-files :allow-ns :allow-files} (keys check))
+                has-forbid? (or (non-empty-pattern-seq? (:forbid-ns check))
+                                (non-empty-pattern-seq? (:forbid-files check)))
+                errs (cond-> []
+                       (seq unknown)
+                       (conj (str label " :check has unknown keys: " (pr-str (vec unknown))))
+
+                       (not has-forbid?)
+                       (conj (str label " :forbid-requires requires a non-empty :forbid-ns and/or :forbid-files vector"))
+
+                       (not (optional-pattern-seq? (:forbid-ns check)))
+                       (conj (str label " :forbid-ns must be a vector of non-blank strings"))
+
+                       (not (optional-pattern-seq? (:forbid-files check)))
+                       (conj (str label " :forbid-files must be a vector of non-blank strings"))
+
+                       (not (optional-pattern-seq? (:allow-ns check)))
+                       (conj (str label " :allow-ns must be a vector of non-blank strings"))
+
+                       (not (optional-pattern-seq? (:allow-files check)))
+                       (conj (str label " :allow-files must be a vector of non-blank strings")))]
+            {:check (cond-> {:type :forbid-requires}
+                      (seq (:forbid-ns check))    (assoc :forbid-ns (vec (:forbid-ns check)))
+                      (seq (:forbid-files check)) (assoc :forbid-files (vec (:forbid-files check)))
+                      (seq (:allow-ns check))     (assoc :allow-ns (vec (:allow-ns check)))
+                      (seq (:allow-files check))  (assoc :allow-files (vec (:allow-files check))))
+             :errors errs})
+
+          :module-encapsulation
+          (let [unknown (remove #{:type :module-pattern :public :allow-facade?
+                                  :allow-same-module? :allow-from :allow-ns}
+                                (keys check))
+                mod-pat (:module-pattern check)
+                errs (cond-> []
+                       (seq unknown)
+                       (conj (str label " :check has unknown keys: " (pr-str (vec unknown))))
+
+                       (or (not (non-blank-string? mod-pat))
+                           (not (str/ends-with? (normalize-rel-path mod-pat) "/*")))
+                       (conj (str label " :module-encapsulation requires :module-pattern ending with '/*' (e.g. \"src/**/domain/*\")"))
+
+                       (not (optional-pattern-seq? (:public check)))
+                       (conj (str label " :public must be a vector of non-blank pattern strings"))
+
+                       (and (contains? check :allow-facade?) (not (boolean? (:allow-facade? check))))
+                       (conj (str label " :allow-facade? must be a boolean"))
+
+                       (and (contains? check :allow-same-module?) (not (boolean? (:allow-same-module? check))))
+                       (conj (str label " :allow-same-module? must be a boolean"))
+
+                       (not (optional-pattern-seq? (:allow-from check)))
+                       (conj (str label " :allow-from must be a vector of non-blank pattern strings"))
+
+                       (not (optional-pattern-seq? (:allow-ns check)))
+                       (conj (str label " :allow-ns must be a vector of non-blank pattern strings")))]
+            {:check (cond-> {:type :module-encapsulation
+                             :module-pattern (when (non-blank-string? mod-pat)
+                                               (normalize-rel-path mod-pat))
+                             :public (vec (or (:public check) []))
+                             :allow-facade? (if (contains? check :allow-facade?)
+                                              (:allow-facade? check)
+                                              true)
+                             :allow-same-module? (if (contains? check :allow-same-module?)
+                                                   (:allow-same-module? check)
+                                                   true)}
+                      (seq (:allow-from check)) (assoc :allow-from (vec (:allow-from check)))
+                      (seq (:allow-ns check))   (assoc :allow-ns (vec (:allow-ns check))))
+             :errors errs})
+
+          :forbid-var-usages
+          (let [unknown (remove #{:type :forbid :allow} (keys check))
+                errs (cond-> []
+                       (seq unknown)
+                       (conj (str label " :check has unknown keys: " (pr-str (vec unknown))))
+
+                       (not (non-empty-pattern-seq? (:forbid check)))
+                       (conj (str label " :forbid-var-usages requires a non-empty :forbid vector of var pattern strings"))
+
+                       (not (optional-pattern-seq? (:allow check)))
+                       (conj (str label " :allow must be a vector of non-blank strings")))]
+            {:check (cond-> {:type :forbid-var-usages
+                             :forbid (vec (or (:forbid check) []))}
+                      (seq (:allow check)) (assoc :allow (vec (:allow check))))
+             :errors errs}))))))
+
+(defn- validate-graph-spec
+  [graph scope-given label]
+  (if-not (map? graph)
+    {:errors [(str label " :graph must be a map")]}
+    (let [unknown (remove #{:edges :leaves :include-self? :max-depth :propagate} (keys graph))
+          edges (or (:edges graph) :require)
+          propagate (or (:propagate graph) :all)
+          include-self? (if (contains? graph :include-self?) (:include-self? graph) true)
+          max-depth (:max-depth graph)
+          eff-scope (or scope-given (if (= edges :call) :fn :file))
+          errs (cond-> []
+                 (seq unknown)
+                 (conj (str label " :graph has unknown keys: " (pr-str (vec unknown))))
+
+                 (not (contains? valid-graph-edges edges))
+                 (conj (str label " :graph :edges must be one of " (pr-str valid-graph-edges)))
+
+                 (not (contains? valid-graph-propagate propagate))
+                 (conj (str label " :graph :propagate must be one of " (pr-str valid-graph-propagate)))
+
+                 (not (boolean? include-self?))
+                 (conj (str label " :graph :include-self? must be a boolean"))
+
+                 (and (some? max-depth) (not (and (integer? max-depth) (pos? max-depth))))
+                 (conj (str label " :graph :max-depth must be a positive integer"))
+
+                 (and (contains? graph :leaves) (not (non-empty-pattern-seq? (:leaves graph))))
+                 (conj (str label " :graph :leaves must be a non-empty vector of pattern strings"))
+
+                 (and (= edges :require) (not= eff-scope :file))
+                 (conj (str label " :graph with :edges :require requires :scope :file"))
+
+                 (and (= edges :call) (not (contains? #{:fn :public-fn} eff-scope)))
+                 (conj (str label " :graph with :edges :call requires :scope :fn or :public-fn")))]
+      {:graph (cond-> {:edges edges
+                       :include-self? include-self?
+                       :propagate propagate}
+                (some? max-depth) (assoc :max-depth max-depth)
+                (seq (:leaves graph)) (assoc :leaves (vec (:leaves graph))))
+       :scope eff-scope
+       :errors errs})))
+
 (defn- resolve-and-validate-rule
   [rule idx catalogs contexts]
   (let [rule-id (if (map? rule) (:id rule) nil)
         label (str "Rule #" idx (when rule-id (str " (" rule-id ")")))]
     (if-not (map? rule)
       {:errors [(str label " must be a map")]}
-      (let [scope (or (:scope rule) :file)
-            base-errors (cond-> []
-                          (not (keyword? rule-id))
-                          (conj (str label " requires a keyword :id"))
+      (let [has-check? (contains? rule :check)
+            has-graph? (contains? rule :graph)
+            has-questions? (contains? rule :questions)
+            kind (cond
+                   has-check? :deterministic
+                   has-graph? :graph
+                   :else :semantic)]
+        (case kind
+          :deterministic
+          (let [scope (or (:scope rule) :file)
+                severity (or (:severity rule) :fail)
+                base-errors (cond-> []
+                              (not (keyword? rule-id))
+                              (conj (str label " requires a keyword :id"))
 
-                          (or (not (sequential? (:files rule)))
-                              (empty? (:files rule))
-                              (not (every? non-blank-string? (:files rule))))
-                          (conj (str label " requires a non-empty vector of file pattern strings in :files"))
+                              (not (non-empty-pattern-seq? (:files rule)))
+                              (conj (str label " requires a non-empty vector of file pattern strings in :files"))
 
-                          (not (contains? valid-scopes scope))
-                          (conj (str label " :scope must be one of " (pr-str valid-scopes)))
+                              (not= scope :file)
+                              (conj (str label " deterministic rules only support :scope :file"))
 
-                          (or (not (map? (:questions rule)))
-                              (empty? (:questions rule)))
-                          (conj (str label " requires a non-empty :questions map"))
+                              (not (contains? valid-severities severity))
+                              (conj (str label " :severity must be one of " (pr-str valid-severities)))
 
-                          (and (contains? rule :message) (not (non-blank-string? (:message rule))))
-                          (conj (str label " :message must be a non-blank string")))]
-        (if (seq base-errors)
-          {:errors base-errors}
-          (let [q-results (map (fn [[q-id q]]
-                                 (assoc (resolve-and-validate-question rule-id q-id q catalogs)
-                                        :q-id q-id))
-                               (:questions rule))
-                q-errors (vec (mapcat :errors q-results))
-                resolved-qs (into {} (keep (fn [{:keys [q-id question]}]
-                                             (when question [q-id question]))
-                                           q-results))
-                verdict (:verdict rule)
-                verdict-errors (cond
-                                 (nil? verdict) []
-                                 (not (map? verdict)) [(str label " :verdict must be a map with :warn and/or :fail")]
-                                 :else
-                                 (let [unknown (remove #{:warn :fail} (keys verdict))]
-                                   (cond-> []
-                                     (seq unknown)
-                                     (conj (str label " :verdict has unknown keys: " (pr-str (vec unknown))))
+                              (or has-questions? (contains? rule :verdict) has-graph?)
+                              (conj (str label " deterministic :check rules cannot combine :questions, :verdict, or :graph"))
 
-                                     (contains? verdict :warn)
-                                     (into (validate-verdict-expr (:warn verdict) resolved-qs (str label " :verdict :warn")))
+                              (and (contains? rule :message) (not (non-blank-string? (:message rule))))
+                              (conj (str label " :message must be a non-blank string")))
+                check-res (validate-deterministic-check (:check rule) label)
+                all-errors (into base-errors (:errors check-res))]
+            {:rule (when (empty? all-errors)
+                     (assoc rule
+                            :kind :deterministic
+                            :scope :file
+                            :severity severity
+                            :files (vec (:files rule))
+                            :check (:check check-res)))
+             :errors all-errors})
 
-                                     (contains? verdict :fail)
-                                     (into (validate-verdict-expr (:fail verdict) resolved-qs (str label " :verdict :fail"))))))
-                has-any-gate? (or (some #(or (contains? % :warn) (contains? % :fail))
-                                        (vals resolved-qs))
-                                  (contains? verdict :warn)
-                                  (contains? verdict :fail))
-                gate-errors (if (or (seq q-errors) (seq verdict-errors) has-any-gate?)
-                              []
-                              [(str label " must define at least one :warn or :fail gate (inline on a question or in :verdict)")])
-                ctx-res (resolve-and-validate-rule-context (:context rule) contexts label)
-                ctx-errors (:errors ctx-res)
-                resolved-ctx (:context ctx-res)
-                all-errors (-> (vec q-errors)
-                               (into verdict-errors)
-                               (into gate-errors)
-                               (into ctx-errors))]
-            {:rule (cond-> (assoc rule
-                                  :scope scope
-                                  :files (vec (:files rule))
-                                  :questions resolved-qs)
-                     (some? resolved-ctx) (assoc :context resolved-ctx)
-                     (nil? resolved-ctx)  (dissoc :context))
-             :errors all-errors}))))))
+          (:semantic :graph)
+          (let [graph-res (when has-graph?
+                            (validate-graph-spec (:graph rule) (:scope rule) label))
+                scope (if has-graph?
+                        (or (:scope graph-res) (:scope rule) :file)
+                        (or (:scope rule) :file))
+                base-errors (cond-> []
+                              (not (keyword? rule-id))
+                              (conj (str label " requires a keyword :id"))
+
+                              (not (non-empty-pattern-seq? (:files rule)))
+                              (conj (str label " requires a non-empty vector of file pattern strings in :files"))
+
+                              (not (contains? valid-scopes scope))
+                              (conj (str label " :scope must be one of " (pr-str valid-scopes)))
+
+                              (or (not (map? (:questions rule)))
+                                  (empty? (:questions rule)))
+                              (conj (str label " requires a non-empty :questions map"))
+
+                              (and (contains? rule :message) (not (non-blank-string? (:message rule))))
+                              (conj (str label " :message must be a non-blank string"))
+
+                              (seq (:errors graph-res))
+                              (into (:errors graph-res)))]
+            (if (seq base-errors)
+              {:errors base-errors}
+              (let [q-results (map (fn [[q-id q]]
+                                     (assoc (resolve-and-validate-question rule-id q-id q catalogs)
+                                            :q-id q-id))
+                                   (:questions rule))
+                    q-errors (vec (mapcat :errors q-results))
+                    resolved-qs (into {} (keep (fn [{:keys [q-id question]}]
+                                                 (when question [q-id question]))
+                                               q-results))
+                    verdict (:verdict rule)
+                    verdict-errors (cond
+                                     (nil? verdict) []
+                                     (not (map? verdict)) [(str label " :verdict must be a map with :warn and/or :fail")]
+                                     :else
+                                     (let [unknown (remove #{:warn :fail} (keys verdict))]
+                                       (cond-> []
+                                         (seq unknown)
+                                         (conj (str label " :verdict has unknown keys: " (pr-str (vec unknown))))
+
+                                         (contains? verdict :warn)
+                                         (into (validate-verdict-expr (:warn verdict) resolved-qs (str label " :verdict :warn")))
+
+                                         (contains? verdict :fail)
+                                         (into (validate-verdict-expr (:fail verdict) resolved-qs (str label " :verdict :fail"))))))
+                    has-any-gate? (or (some #(or (contains? % :warn) (contains? % :fail))
+                                            (vals resolved-qs))
+                                      (contains? verdict :warn)
+                                      (contains? verdict :fail))
+                    gate-errors (if (or (seq q-errors) (seq verdict-errors) has-any-gate?)
+                                  []
+                                  [(str label " must define at least one :warn or :fail gate (inline on a question or in :verdict)")])
+                    ctx-res (resolve-and-validate-rule-context (:context rule) contexts label)
+                    ctx-errors (:errors ctx-res)
+                    resolved-ctx (:context ctx-res)
+                    all-errors (-> (vec q-errors)
+                                   (into verdict-errors)
+                                   (into gate-errors)
+                                   (into ctx-errors))]
+                {:rule (cond-> (assoc rule
+                                      :kind kind
+                                      :scope scope
+                                      :files (vec (:files rule))
+                                      :questions resolved-qs)
+                         has-graph?           (assoc :graph (:graph graph-res))
+                         (some? resolved-ctx) (assoc :context resolved-ctx)
+                         (nil? resolved-ctx)  (dissoc :context))
+                 :errors all-errors}))))))))
+
+(defn- resolve-and-validate-plugins
+  [raw-plugins]
+  (cond
+    (nil? raw-plugins)
+    {:plugins [] :errors []}
+
+    (not (sequential? raw-plugins))
+    {:plugins [] :errors [":plugins must be a sequence of plugin maps"]}
+
+    :else
+    (let [results
+          (map-indexed
+           (fn [idx p]
+             (let [pid (when (map? p) (:id p))
+                   label (str "Plugin #" idx (when pid (str " (" pid ")")))]
+               (if-not (map? p)
+                 {:errors [(str label " must be a map")]}
+                 (let [unknown (remove #{:id :bthread :await? :capabilities :config} (keys p))
+                       await? (if (contains? p :await?) (:await? p) false)
+                       caps (:capabilities p)
+                       cfg (:config p)
+                       errs (cond-> []
+                              (seq unknown)
+                              (conj (str label " has unknown keys: " (pr-str (vec unknown))))
+
+                              (not (keyword? pid))
+                              (conj (str label " requires a keyword :id"))
+
+                              (not (valid-callable-ref? (:bthread p)))
+                              (conj (str label " :bthread must be a qualified symbol (e.g. my.ns/make-plugin) or function"))
+
+                              (not (boolean? await?))
+                              (conj (str label " :await? must be a boolean"))
+
+                              (and (some? caps)
+                                   (or (not (or (set? caps) (sequential? caps)))
+                                       (not (every? keyword? caps))))
+                              (conj (str label " :capabilities must be a set or vector of capability keywords"))
+
+                              (and (some? cfg) (not (map? cfg)))
+                              (conj (str label " :config must be a map")))]
+                   {:plugin (when (empty? errs)
+                              (cond-> {:id pid
+                                       :bthread (:bthread p)
+                                       :await? await?}
+                                (seq caps) (assoc :capabilities (set caps))
+                                (some? cfg) (assoc :config cfg)))
+                    :errors errs}))))
+           raw-plugins)
+          resolved (vec (keep :plugin results))
+          dup-ids (->> resolved
+                       (map :id)
+                       frequencies
+                       (keep (fn [[id cnt]] (when (> cnt 1) id)))
+                       vec)
+          errs (cond-> (vec (mapcat :errors results))
+                 (seq dup-ids)
+                 (conj (str "Duplicate plugin :id(s): " (pr-str dup-ids))))]
+      {:plugins resolved :errors errs})))
+
+(defn- resolve-and-validate-policy
+  [raw-policy]
+  (cond
+    (nil? raw-policy)
+    {:policy nil :errors []}
+
+    (valid-callable-ref? raw-policy)
+    {:policy {:router raw-policy} :errors []}
+
+    (map? raw-policy)
+    (let [unknown (remove #{:router :config} (keys raw-policy))
+          errs (cond-> []
+                 (seq unknown)
+                 (conj (str ":policy has unknown keys: " (pr-str (vec unknown))))
+
+                 (not (valid-callable-ref? (:router raw-policy)))
+                 (conj ":policy :router must be a qualified symbol (e.g. my.ns/route-policy) or function")
+
+                 (and (contains? raw-policy :config) (not (map? (:config raw-policy))))
+                 (conj ":policy :config must be a map"))]
+      {:policy (when (empty? errs)
+                 (cond-> {:router (:router raw-policy)}
+                   (contains? raw-policy :config) (assoc :config (:config raw-policy))))
+       :errors errs})
+
+    :else
+    {:policy nil
+     :errors [":policy must be a qualified symbol, function, or map {:router <sym-or-fn> :config {...}}"]}))
 
 (defn required-context-specs
   "Return the ordered distinct vector of context specs referenced by rules in RESOLVED-CONFIG."
@@ -537,8 +826,8 @@
           ctx-specs)))
 
 (defn resolve-config
-  "Validate and resolve a Solon config map (expanding :catalogs and :contexts references
-   and applying defaults).
+  "Validate and resolve a Solon config map (expanding :catalogs, :contexts,
+   deterministic/graph rules, :plugins, and :policy references, and applying defaults).
    Throws ex-info with {:type :solon/invalid-config :errors [...]} when invalid."
   [raw-config]
   (when-not (map? raw-config)
@@ -548,9 +837,13 @@
   (let [catalogs (or (:catalogs raw-config) {})
         ctx-res (resolve-and-validate-contexts (:contexts raw-config))
         contexts (:contexts ctx-res)
+        plugins-res (resolve-and-validate-plugins (:plugins raw-config))
+        policy-res (resolve-and-validate-policy (:policy raw-config))
         ignore (or (:ignore raw-config) default-ignore)
         provider (merge default-provider (:provider raw-config))
         cache-cfg (:cache raw-config)
+        raw-rules (if (contains? raw-config :rules) (:rules raw-config) [])
+        has-plugins? (boolean (seq (:plugins plugins-res)))
         top-errors (cond-> []
                      (not (map? catalogs))
                      (conj ":catalogs must be a map of catalog-id -> options map")
@@ -558,23 +851,31 @@
                      (seq (:errors ctx-res))
                      (into (:errors ctx-res))
 
+                     (seq (:errors plugins-res))
+                     (into (:errors plugins-res))
+
+                     (seq (:errors policy-res))
+                     (into (:errors policy-res))
+
                      (or (not (sequential? ignore))
                          (not (every? non-blank-string? ignore)))
                      (conj ":ignore must be a sequence of non-blank pattern strings")
 
-                     (or (not (sequential? (:rules raw-config)))
-                         (empty? (:rules raw-config)))
-                     (conj ":rules must be a non-empty vector of rule maps")
+                     (not (sequential? raw-rules))
+                     (conj ":rules must be a vector of rule maps")
+
+                     (and (sequential? raw-rules) (empty? raw-rules) (not has-plugins?))
+                     (conj ":rules must be a non-empty vector of rule maps (unless :plugins is non-empty)")
 
                      (not (map? provider))
                      (conj ":provider must be a map")
 
                      (and (some? cache-cfg) (not (map? cache-cfg)))
                      (conj ":cache must be a map (e.g. {:enabled? true :dir \".solon-cache\"})"))
-        rule-results (when (sequential? (:rules raw-config))
+        rule-results (when (sequential? raw-rules)
                        (map-indexed (fn [idx r]
                                       (resolve-and-validate-rule r idx catalogs contexts))
-                                    (:rules raw-config)))
+                                    raw-rules))
         resolved-rules (vec (keep :rule rule-results))
         dup-ids (->> resolved-rules
                      (map :id)
@@ -596,7 +897,9 @@
              :contexts contexts
              :provider provider
              :rules resolved-rules}
-      (some? cache-cfg) (assoc :cache cache-cfg))))
+      (some? cache-cfg)             (assoc :cache cache-cfg)
+      (seq (:plugins plugins-res))  (assoc :plugins (:plugins plugins-res))
+      (some? (:policy policy-res))  (assoc :policy (:policy policy-res)))))
 
 (defn parse-edn-string
   "Parse an EDN config string and validate/resolve it."

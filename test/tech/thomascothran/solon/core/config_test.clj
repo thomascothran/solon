@@ -208,3 +208,82 @@
                  (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest deterministic-graph-plugins-policy-config-test
+  (testing "Valid deterministic, hybrid graph, :plugins, and :policy configs resolve cleanly"
+    (let [edn-str (str "{:plugins [{:id :guard :bthread my.ns/make-guard :config {:limit 3}}"
+                       "           {:id :audit :bthread my.ns/make-audit :await? true :capabilities #{:clojure/symbols}}]"
+                       " :policy {:router my.ns/route-policy :config {:max-warns 1}}"
+                       " :rules [{:id :encap"
+                       "          :files [\"src/**/*.clj\"]"
+                       "          :check {:type :module-encapsulation"
+                       "                  :module-pattern \"src/**/domain/*\""
+                       "                  :public [\"api.clj\"]}}"
+                       "         {:id :no-infra"
+                       "          :files [\"src/**/domain/**/*.clj\"]"
+                       "          :severity :warn"
+                       "          :check {:type :forbid-requires"
+                       "                  :forbid-ns [\"**.infra.**\"]"
+                       "                  :allow-ns [\"app.infra.protocol\"]}}"
+                       "         {:id :no-eval"
+                       "          :files [\"src/**/*.clj\"]"
+                       "          :check {:type :forbid-var-usages"
+                       "                  :forbid [\"clojure.core/eval\"]}}"
+                       "         {:id :domain-no-db"
+                       "          :files [\"src/**/domain/**/*.clj\"]"
+                       "          :graph {:edges :require :max-depth 4 :propagate :fail-only}"
+                       "          :questions {:db {:type :noul :ask \"DB?\" :fail [:>= 0.8]}}}"
+                       "         {:id :pure-fn-graph"
+                       "          :files [\"src/**/domain/**/*.clj\"]"
+                       "          :graph {:edges :call :include-self? false}"
+                       "          :questions {:db {:type :noul :ask \"DB?\" :fail [:>= 0.8]}}}]}")
+          resolved (config/parse-edn-string edn-str)]
+      (is (= 2 (count (:plugins resolved))))
+      (is (= 'my.ns/make-guard (get-in resolved [:plugins 0 :bthread])))
+      (is (false? (get-in resolved [:plugins 0 :await?])))
+      (is (true? (get-in resolved [:plugins 1 :await?])))
+      (is (= #{:clojure/symbols} (get-in resolved [:plugins 1 :capabilities])))
+      (is (= 'my.ns/route-policy (get-in resolved [:policy :router])))
+      (is (= {:max-warns 1} (get-in resolved [:policy :config])))
+      (is (= [:deterministic :deterministic :deterministic :graph :graph]
+             (mapv :kind (:rules resolved))))
+      (is (= :file (:scope (nth (:rules resolved) 3))))
+      (is (= :fn (:scope (nth (:rules resolved) 4))))))
+
+  (testing "Plugin-only config allows empty :rules and shorthand :policy symbol"
+    (let [resolved (config/parse-edn-string
+                    "{:plugins [{:id :p1 :bthread my.ns/p1 :await? true}]
+                      :policy my.ns/route}")]
+      (is (= [] (:rules resolved)))
+      (is (= 'my.ns/route (get-in resolved [:policy :router])))))
+
+  (testing "Invalid deterministic, graph, plugin, and policy configs fail closed"
+    (doseq [bad-cfg [{:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-requires :forbid-ns ["a.b"]}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :module-encapsulation :module-pattern "src/domain"}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-requires}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-var-usages :forbid []}}]}
+                     {:rules [{:id :r :files ["a.clj"] :scope :public-fn
+                               :graph {:edges :require}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"] :scope :file
+                               :graph {:edges :call}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :graph {:edges :require :max-depth 0}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:plugins [{:id :p :bthread 'unqualified}]}
+                     {:plugins [{:id :p :bthread 'a.b/f1}
+                                {:id :p :bthread 'a.b/f2}]}
+                     {:rules [{:id :r :files ["a.clj"] :check {:type :forbid-requires :forbid-ns ["x"]}}]
+                      :policy {:router "not-a-symbol"}}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))
