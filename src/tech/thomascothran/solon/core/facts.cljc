@@ -1,21 +1,36 @@
 (ns tech.thomascothran.solon.core.facts
   "Pure, portable codebase fact model, extractor capability derivation,
-   Clojure analysis normalization, source slicing, and rule-to-unit expansion.
+   multi-language fact merging, source slicing, and rule-to-unit expansion.
 
    What it owns:
      - Deriving required extractor capabilities from resolved solon.edn config
        (so pure :file configs never invoke language analyzers).
-     - Normalizing raw clj-kondo analysis + edamame AST metadata into a stable,
-       deduplicated (.cljc-aware), deterministically ordered :clojure fact map.
-     - Pure 1-based line/column source slicing from raw file strings.
+     - Partitioning matched files across registered languages (via core.lang).
+     - Merging normalized per-language code facts into one deterministic map.
      - Expanding declarative rules (:file, :public-fn, :fn, :docstring) against
-       normalized facts into evaluation units (and fail-closed parse-error units)."
-  (:require [clojure.string :as str]
-            [tech.thomascothran.solon.core.config :as config]
+       normalized facts into evaluation units (and fail-closed parse-error units).
+
+   Per-language analysis normalizers live in tech.thomascothran.solon.core.facts.*
+   and are re-exported here for backwards compatibility."
+  (:require [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.facts.clojure :as facts-clj]
+            [tech.thomascothran.solon.core.facts.common :as common]
+            [tech.thomascothran.solon.core.facts.typescript :as facts-ts]
+            [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector]))
 
+;; ---------------------------------------------------------------------------
+;; Language metadata aliases (delegating to core.lang)
+;; ---------------------------------------------------------------------------
+
 (def clojure-extensions
-  #{".clj" ".cljs" ".cljc" ".bb"})
+  (:extensions (lang/language-for-id :clojure)))
+
+(def js-ts-extensions
+  (:extensions (lang/language-for-id :js-ts)))
+
+(def js-ts-langs
+  (:langs (lang/language-for-id :js-ts)))
 
 (def symbol-scopes
   #{:public-fn :fn :docstring})
@@ -26,33 +41,44 @@
 (def clojure-capabilities
   #{:clojure/symbols :clojure/requires :clojure/var-usages :clojure/graph})
 
-(def ^:private defn-defs
-  #{"clojure.core/defn" "cljs.core/defn"})
-
-(def ^:private defn-private-defs
-  #{"clojure.core/defn-" "cljs.core/defn-"})
-
-(def ^:private defmacro-defs
-  #{"clojure.core/defmacro" "cljs.core/defmacro"})
-
-(def ^:private defmulti-defs
-  #{"clojure.core/defmulti" "cljs.core/defmulti"})
-
 (defn clojure-file?
   "Return true when PATH has a recognized Clojure source extension."
   [path]
-  (when (string? path)
-    (let [lower (str/lower-case (selector/normalize-path path))]
-      (boolean (some #(str/ends-with? lower %) clojure-extensions)))))
+  (lang/lang-file? :clojure path))
+
+(defn js-ts-file?
+  "Return true when PATH has a recognized JavaScript or TypeScript source extension."
+  [path]
+  (lang/lang-file? :js-ts path))
+
+(defn supported-code-file?
+  "Return true when PATH has a source extension supported by a Solon language extractor."
+  [path]
+  (lang/supported-code-file? path))
 
 (defn default-lang-for-path
   "Infer default dialect keyword from a Clojure file path."
   [path]
-  (let [lower (str/lower-case (or path ""))]
-    (cond
-      (str/ends-with? lower ".cljs") :cljs
-      (str/ends-with? lower ".bb")   :bb
-      :else                          :clj)))
+  (or (when (lang/lang-file? :clojure path)
+        (lang/default-dialect-for-path path))
+      :clj))
+
+(defn default-js-ts-lang-for-path
+  "Infer default dialect keyword from a JavaScript or TypeScript file path."
+  [path]
+  (or (when (lang/lang-file? :js-ts path)
+        (lang/default-dialect-for-path path))
+      :js))
+
+(defn qualified-symbol
+  "Format a qualified symbol string from MODULE-OR-NS and NAME-STR using the
+   separator defined by the language descriptor for LANGS-OR-PATH."
+  [module-or-ns name-str langs-or-path]
+  (lang/qualified-symbol module-or-ns name-str langs-or-path))
+
+;; ---------------------------------------------------------------------------
+;; Capability derivation
+;; ---------------------------------------------------------------------------
 
 (defn rule-capabilities
   "Return the set of extractor capabilities required by a single RULE."
@@ -92,7 +118,7 @@
 (defn required-capabilities
   "Derive the full set of extractor capabilities needed for a resolved CONFIG
    (aggregating across :rules and :plugins). When every rule targets :file and
-   no deterministic/graph rules or plugin capabilities request Clojure analysis,
+   no deterministic/graph rules or plugin capabilities request code analysis,
    returns #{:file/contents} so language analyzers are skipped completely."
   [resolved-config]
   (let [from-rules (reduce (fn [acc rule]
@@ -111,10 +137,31 @@
   [capabilities]
   (boolean (some #(= "clojure" (namespace %)) capabilities)))
 
-(defn graph-capabilities?
-  "Return true if CAPABILITIES requires full codebase Clojure graph context."
+(defn code-capabilities?
+  "Return true if CAPABILITIES requires language-level code extraction
+   (:clojure/*, :code/*, :typescript/*, or :js/*)."
   [capabilities]
-  (contains? capabilities :clojure/graph))
+  (boolean (some #(contains? #{"clojure" "code" "typescript" "js"} (namespace %)) capabilities)))
+
+(defn graph-capabilities?
+  "Return true if CAPABILITIES requires full codebase graph context."
+  [capabilities]
+  (boolean (some #{:clojure/graph :code/graph :typescript/graph :js/graph} capabilities)))
+
+(defn empty-code-facts
+  "Return an empty canonical code facts map."
+  []
+  (common/empty-code-facts))
+
+(defn code-facts
+  "Retrieve the normalized multi-language code facts map from FACTS,
+   preferring :code when present and falling back to :clojure."
+  [facts]
+  (or (:code facts) (:clojure facts)))
+
+;; ---------------------------------------------------------------------------
+;; Changed-line overlap & language-partitioned file selection
+;; ---------------------------------------------------------------------------
 
 (defn location-overlaps-changed-lines?
   "Return true when 1-based LOCATION ({:line :end-line}) overlaps CHANGED-RANGES.
@@ -137,365 +184,163 @@
                     (>= r-end start-line)))
              changed-ranges)))))
 
+(defn target-paths-for-lang
+  "Return the sorted vector of normalized file paths for LANG-ID to analyze.
+   When any rule requires graph capabilities (or :include-all? is true), returns
+   all LANG-ID files in FILES so cross-file graphs are complete; otherwise
+   returns only LANG-ID files matched by rules requiring code capabilities."
+  ([lang-id rules files]
+   (target-paths-for-lang lang-id rules files {}))
+  ([lang-id rules files {:keys [include-all?]}]
+   (let [all-paths (vec (sort (map (comp selector/normalize-path :path) files)))
+         needs-graph? (boolean (some #(graph-capabilities? (rule-capabilities %)) rules))]
+     (if (or include-all? needs-graph?)
+       (vec (filter #(lang/lang-file? lang-id %) all-paths))
+       (let [code-rules (filter #(code-capabilities? (rule-capabilities %)) rules)]
+         (->> code-rules
+              (mapcat #(selector/select-files (:files %) all-paths))
+              (filter #(lang/lang-file? lang-id %))
+              distinct
+              sort
+              vec))))))
+
+(defn select-files-for-lang
+  "Filter FILES to normalized file maps belonging to LANG-ID matched by at least
+   one rule in RULES requiring code analysis capabilities."
+  ([lang-id rules files]
+   (select-files-for-lang lang-id rules files {}))
+  ([lang-id rules files opts]
+   (let [target-paths (set (target-paths-for-lang lang-id rules files opts))]
+     (into []
+           (keep (fn [f]
+                   (let [norm (selector/normalize-path (:path f))]
+                     (when (contains? target-paths norm)
+                       (assoc f :path norm)))))
+           files))))
+
+(defn select-files-by-lang
+  "Partition FILES into a map of {lang-id [file-maps...]} containing only
+   registered languages with at least one targeted file.
+   When :include-all? is true (or any rule requires graph capabilities),
+   includes every supported code file grouped by its registered :lang-id;
+   otherwise includes only files matched by rules requiring code capabilities."
+  ([rules files]
+   (select-files-by-lang rules files {}))
+  ([rules files {:keys [include-all?]}]
+   (let [norm-files (mapv #(update % :path selector/normalize-path) files)
+         all-paths (vec (sort (map :path norm-files)))
+         needs-graph? (boolean (some #(graph-capabilities? (rule-capabilities %)) rules))
+         target-paths (if (or include-all? needs-graph?)
+                        (set (filter lang/supported-code-file? all-paths))
+                        (let [code-rules (filter #(code-capabilities? (rule-capabilities %)) rules)]
+                          (->> code-rules
+                               (mapcat #(selector/select-files (:files %) all-paths))
+                               (filter lang/supported-code-file?)
+                               set)))]
+     (->> norm-files
+          (filter #(contains? target-paths (:path %)))
+          (group-by #(-> % :path lang/language-for-path :id))
+          (into {}
+                (keep (fn [[lang-id fs]]
+                        (when (and lang-id (seq fs))
+                          [lang-id (vec fs)]))))))))
+
 (defn clojure-target-paths
-  "Return the sorted vector of normalized Clojure file paths to analyze.
-   When any rule requires :clojure/graph, returns all Clojure files in FILES so
-   cross-file require and call graphs are complete; otherwise returns only
-   Clojure files matched by rules requiring :clojure/* capabilities."
+  "Return the sorted vector of normalized Clojure file paths to analyze."
   [rules files]
-  (let [all-paths (vec (sort (map (comp selector/normalize-path :path) files)))
-        needs-graph? (boolean (some #(graph-capabilities? (rule-capabilities %)) rules))]
-    (if needs-graph?
-      (vec (filter clojure-file? all-paths))
-      (let [clj-rules (filter #(clojure-capabilities? (rule-capabilities %)) rules)]
-        (->> clj-rules
-             (mapcat #(selector/select-files (:files %) all-paths))
-             (filter clojure-file?)
-             distinct
-             sort
-             vec)))))
+  (target-paths-for-lang :clojure rules files))
 
 (defn select-clojure-files
   "Filter FILES to normalized Clojure file maps matched by at least one rule in
-   RULES that requires :clojure/* capabilities."
+   RULES that requires code analysis capabilities."
   [rules files]
-  (let [target-paths (set (clojure-target-paths rules files))]
-    (into []
-          (keep (fn [f]
-                  (let [norm (selector/normalize-path (:path f))]
-                    (when (contains? target-paths norm)
-                      (assoc f :path norm)))))
-          files)))
+  (select-files-for-lang :clojure rules files))
+
+(defn js-ts-target-paths
+  "Return the sorted vector of normalized JS/TS file paths to analyze."
+  [rules files]
+  (target-paths-for-lang :js-ts rules files))
+
+(defn select-js-ts-files
+  "Filter FILES to normalized JS/TS file maps matched by at least one rule in
+   RULES that requires code analysis capabilities."
+  [rules files]
+  (select-files-for-lang :js-ts rules files))
+
+;; ---------------------------------------------------------------------------
+;; Source slicing & normalizer delegates (backwards compatibility)
+;; ---------------------------------------------------------------------------
 
 (defn slice-source
   "Extract exact substring from CONTENT using a 1-based location map
    {:line :col :end-line :end-col} (where :col is 1-based inclusive and
    :end-col is 1-based exclusive, matching clj-kondo and edamame).
    Returns nil when bounds are absent or out of range."
-  [content {:keys [line col end-line end-col]}]
-  (when (and (string? content)
-             (integer? line) (integer? col)
-             (integer? end-line) (integer? end-col)
-             (pos? line) (pos? col)
-             (>= end-line line))
-    (let [lines (str/split content #"\r?\n" -1)
-          n-lines (count lines)]
-      (when (<= end-line n-lines)
-        (let [start-idx (dec line)
-              end-idx (dec end-line)]
-          (if (= start-idx end-idx)
-            (let [s (nth lines start-idx)
-                  c0 (max 0 (min (count s) (dec col)))
-                  c1 (max c0 (min (count s) (dec end-col)))]
-              (subs s c0 c1))
-            (let [first-s (nth lines start-idx)
-                  first-part (subs first-s (max 0 (min (count first-s) (dec col))))
-                  mid-parts (subvec lines (inc start-idx) end-idx)
-                  last-s (nth lines end-idx)
-                  last-part (subs last-s 0 (max 0 (min (count last-s) (dec end-col))))]
-              (str/join "\n" (concat [first-part] mid-parts [last-part])))))))))
-
-(defn- location-from-kondo
-  [{:keys [row col end-row end-col name-end-row name-end-col]}]
-  (when (and (integer? row) (integer? col))
-    (let [er (or end-row name-end-row)
-          ec (or end-col name-end-col)]
-      (cond-> {:line row
-               :col col}
-        (integer? er) (assoc :end-line er)
-        (integer? ec) (assoc :end-col ec)))))
-
-(defn- merge-location
-  [loc-a loc-b]
-  (let [a (or loc-a {})
-        b (or loc-b {})]
-    (when (or (:line a) (:line b))
-      (cond-> {:line (or (:line a) (:line b))
-               :col (or (:col a) (:col b))}
-        (or (:end-line a) (:end-line b)) (assoc :end-line (or (:end-line a) (:end-line b)))
-        (or (:end-col a) (:end-col b))   (assoc :end-col (or (:end-col a) (:end-col b)))))))
-
-(defn- sym->str
-  [x]
-  (when (some? x)
-    (cond
-      (string? x) x
-      (symbol? x) (str x)
-      (keyword? x) (if-let [ns-part (namespace x)]
-                     (str ns-part "/" (name x))
-                     (name x))
-      :else (str x))))
-
-(defn- classify-definition
-  [vd ast-info]
-  (let [defined-by (sym->str (:defined-by vd))
-        lint-as (sym->str (:defined-by->lint-as vd))
-        effective (or lint-as defined-by)
-        kind (cond
-               (contains? defn-defs defined-by)         :defn
-               (contains? defn-private-defs defined-by) :defn-
-               (contains? defmacro-defs defined-by)     :defmacro
-               (contains? defmulti-defs defined-by)     :defmulti
-               (or (contains? defn-defs effective)
-                   (contains? defn-private-defs effective))
-               :custom-defn
-               (contains? defmacro-defs effective)
-               :custom-defmacro
-               (:fn-def? ast-info)                      :def-fn
-               :else                                    :def)
-        callable? (not= kind :def)
-        private? (boolean
-                  (or (:private vd)
-                      (get-in vd [:meta :private])
-                      (= kind :defn-)
-                      (contains? defn-private-defs effective)
-                      (:private? ast-info)))]
-    {:kind kind
-     :callable? callable?
-     :private? private?
-     :defined-by defined-by
-     :lint-as lint-as}))
-
-(defn- syntax-finding?
-  [{:keys [type]}]
-  (contains? #{:syntax :reader-error} type))
-
-(defn- collect-parse-errors
-  [ast-by-path kondo-findings]
-  (let [ast-errors (reduce-kv
-                    (fn [acc path info]
-                      (if-let [err (:error info)]
-                        (assoc acc path (merge {:type :solon/parse-error
-                                                :path path}
-                                               err))
-                        acc))
-                    {}
-                    (or ast-by-path {}))
-        all-errors (reduce
-                    (fn [acc finding]
-                      (let [path (selector/normalize-path (or (:path finding) (:filename finding) ""))]
-                        (if (and (syntax-finding? finding)
-                                 (not (str/blank? path))
-                                 (not (contains? acc path)))
-                          (assoc acc path
-                                 (cond-> {:type :solon/parse-error
-                                          :path path
-                                          :message (or (:message finding) "Clojure syntax error")}
-                                   (integer? (:row finding))
-                                   (assoc :location {:line (:row finding)
-                                                     :col (or (:col finding) 1)})))
-                          acc)))
-                    ast-errors
-                    (or kondo-findings []))]
-    (->> (vals all-errors)
-         (sort-by (fn [e] [(:path e)
-                           (get-in e [:location :line] 0)
-                           (get-in e [:location :col] 0)]))
-         vec)))
-
-(defn- lookup-ast-entry
-  [entries-map line col name-str]
-  (or (get entries-map [line col])
-      (when (and name-str (integer? line))
-        (some (fn [[_ v]]
-                (when (and (= name-str (:name v))
-                           (= line (get-in v [:location :line])))
-                  v))
-              entries-map))))
+  [content location]
+  (common/slice-source content location))
 
 (defn normalize-clojure-analysis
   "Normalize raw clj-kondo :analysis, edamame AST metadata (:ast-by-path), and
-   :kondo-findings into the canonical :clojure fact map:
-   {:namespaces [...] :requires [...] :definitions [...] :var-usages [...] :errors [...]}.
+   :kondo-findings into the canonical code fact map.
+   Delegates to tech.thomascothran.solon.core.facts.clojure/normalize-clojure-analysis."
+  [opts]
+  (facts-clj/normalize-clojure-analysis opts))
 
-   Deduplicates .cljc dual-dialect (:clj/:cljs) entries at the same location into
-   one record with :langs #{:clj :cljs}, excludes broken files into :errors, and
-   sorts all collections deterministically."
-  [{:keys [files analysis ast-by-path kondo-findings]}]
-  (let [content-by-path (into {}
-                              (map (fn [f] [(selector/normalize-path (:path f)) (:content f)]))
-                              files)
-        errors (collect-parse-errors ast-by-path kondo-findings)
-        error-paths (set (map :path errors))
+(defn normalize-ts-analysis
+  "Normalize raw TypeScript/JavaScript extractor output into the canonical code
+   fact map.
+   Delegates to tech.thomascothran.solon.core.facts.typescript/normalize-ts-analysis."
+  [opts]
+  (facts-ts/normalize-ts-analysis opts))
 
-        ;; 1. Namespaces
-        namespaces
-        (->> (:namespace-definitions analysis)
-             (reduce
-              (fn [acc nd]
-                (let [path (selector/normalize-path (or (:path nd) (:filename nd) ""))]
-                  (if (or (str/blank? path) (contains? error-paths path))
-                    acc
-                    (let [ns-str (sym->str (:name nd))
-                          lang (or (:lang nd) (default-lang-for-path path))
-                          k-loc (location-from-kondo nd)
-                          ast-ns (lookup-ast-entry (get-in ast-by-path [path :namespaces])
-                                                   (:line k-loc) (:col k-loc) ns-str)
-                          loc (merge-location k-loc (:location ast-ns))
-                          dedup-key [path ns-str (:line loc) (:col loc)]
-                          doc (or (:doc nd) (:doc ast-ns))
-                          doc-loc (:doc-location ast-ns)]
-                      (update acc dedup-key
-                              (fn [existing]
-                                (if existing
-                                  (cond-> (update existing :langs conj lang)
-                                    (and (nil? (:doc existing)) (some? doc))
-                                    (assoc :doc doc)
-                                    (and (nil? (:doc-location existing)) (some? doc-loc))
-                                    (assoc :doc-location doc-loc)
-                                    (nil? (get-in existing [:location :end-line]))
-                                    (assoc :location (merge-location (:location existing) loc)))
-                                  {:path path
-                                   :ns ns-str
-                                   :doc doc
-                                   :langs #{lang}
-                                   :location loc
-                                   :doc-location doc-loc})))))))
-              {})
-             vals
-             (sort-by (fn [n] [(:path n)
-                               (get-in n [:location :line] 0)
-                               (get-in n [:location :col] 0)
-                               (:ns n)]))
-             vec)
+(defn merge-code-facts
+  "Merge multiple normalized language fact maps into a single deterministically
+   ordered code fact map."
+  [& fact-maps]
+  (let [non-nil (remove nil? fact-maps)]
+    {:namespaces (->> non-nil
+                      (mapcat :namespaces)
+                      (sort-by (fn [n] [(:path n)
+                                        (get-in n [:location :line] 0)
+                                        (get-in n [:location :col] 0)
+                                        (or (:ns n) "")]))
+                      vec)
+     :requires (->> non-nil
+                    (mapcat :requires)
+                    (sort-by (fn [r] [(:path r)
+                                      (get-in r [:location :line] 0)
+                                      (get-in r [:location :col] 0)
+                                      (or (:from r) "")
+                                      (or (:to r) "")
+                                      (or (:alias r) "")]))
+                    vec)
+     :definitions (->> non-nil
+                       (mapcat :definitions)
+                       (sort-by (fn [d] [(:path d)
+                                         (get-in d [:location :line] 0)
+                                         (get-in d [:location :col] 0)
+                                         (or (:symbol d) "")]))
+                       vec)
+     :var-usages (->> non-nil
+                      (mapcat :var-usages)
+                      (sort-by (fn [u] [(:path u)
+                                        (get-in u [:location :line] 0)
+                                        (get-in u [:location :col] 0)
+                                        (or (:from-ns u) "")
+                                        (or (:from-var u) "")
+                                        (or (:to-ns u) "")
+                                        (or (:to-var u) "")]))
+                      vec)
+     :errors (->> non-nil
+                  (mapcat :errors)
+                  (sort-by (fn [e] [(:path e)
+                                    (get-in e [:location :line] 0)
+                                    (get-in e [:location :col] 0)]))
+                  vec)}))
 
-        ;; 2. Requires (namespace usages)
-        requires
-        (->> (:namespace-usages analysis)
-             (reduce
-              (fn [acc nu]
-                (let [path (selector/normalize-path (or (:path nu) (:filename nu) ""))]
-                  (if (or (str/blank? path) (contains? error-paths path))
-                    acc
-                    (let [from-str (sym->str (:from nu))
-                          to-str (sym->str (:to nu))
-                          alias-str (sym->str (:alias nu))
-                          lang (or (:lang nu) (default-lang-for-path path))
-                          loc (location-from-kondo nu)
-                          dedup-key [path from-str to-str alias-str (:line loc) (:col loc)]]
-                      (update acc dedup-key
-                              (fn [existing]
-                                (if existing
-                                  (update existing :langs conj lang)
-                                  (cond-> {:path path
-                                           :from from-str
-                                           :to to-str
-                                           :langs #{lang}
-                                           :location loc}
-                                    alias-str (assoc :alias alias-str)))))))))
-              {})
-             vals
-             (sort-by (fn [r] [(:path r)
-                               (get-in r [:location :line] 0)
-                               (get-in r [:location :col] 0)
-                               (or (:from r) "")
-                               (or (:to r) "")
-                               (or (:alias r) "")]))
-             vec)
-
-        ;; 3. Definitions (var definitions)
-        definitions
-        (->> (:var-definitions analysis)
-             (reduce
-              (fn [acc vd]
-                (let [path (selector/normalize-path (or (:path vd) (:filename vd) ""))]
-                  (if (or (str/blank? path) (contains? error-paths path))
-                    acc
-                    (let [ns-str (sym->str (:ns vd))
-                          name-str (sym->str (:name vd))
-                          symbol-str (if ns-str (str ns-str "/" name-str) name-str)
-                          lang (or (:lang vd) (default-lang-for-path path))
-                          k-loc (location-from-kondo vd)
-                          ast-def (lookup-ast-entry (get-in ast-by-path [path :definitions])
-                                                    (:line k-loc) (:col k-loc) name-str)
-                          loc (merge-location k-loc (:location ast-def))
-                          {:keys [kind callable? private? defined-by lint-as]}
-                          (classify-definition vd ast-def)
-                          arglists (or (when (seq (:arglist-strs vd)) (vec (:arglist-strs vd)))
-                                       (when (seq (:arglists ast-def)) (vec (:arglists ast-def))))
-                          doc (or (:doc vd) (:doc ast-def))
-                          doc-loc (:doc-location ast-def)
-                          source (or (slice-source (get content-by-path path) loc)
-                                     "")
-                          dedup-key [path ns-str name-str (:line loc) (:col loc)]]
-                      (update acc dedup-key
-                              (fn [existing]
-                                (if existing
-                                  (cond-> (update existing :langs conj lang)
-                                    (and (not (:callable? existing)) callable?)
-                                    (assoc :callable? true :kind kind)
-                                    (and (empty? (:arglists existing)) (seq arglists))
-                                    (assoc :arglists arglists)
-                                    (and (nil? (:doc existing)) (some? doc))
-                                    (assoc :doc doc)
-                                    (and (nil? (:doc-location existing)) (some? doc-loc))
-                                    (assoc :doc-location doc-loc))
-                                  (cond-> {:path path
-                                           :ns ns-str
-                                           :name name-str
-                                           :symbol symbol-str
-                                           :kind kind
-                                           :defined-by defined-by
-                                           :lint-as lint-as
-                                           :private? private?
-                                           :callable? callable?
-                                           :doc doc
-                                           :source source
-                                           :langs #{lang}
-                                           :location loc
-                                           :doc-location doc-loc}
-                                    (seq arglists) (assoc :arglists arglists)))))))))
-              {})
-             vals
-             (sort-by (fn [d] [(:path d)
-                               (get-in d [:location :line] 0)
-                               (get-in d [:location :col] 0)
-                               (:symbol d)]))
-             vec)
-
-        ;; 4. Var usages (call / reference graph)
-        var-usages
-        (->> (:var-usages analysis)
-             (reduce
-              (fn [acc vu]
-                (let [path (selector/normalize-path (or (:path vu) (:filename vu) ""))]
-                  (if (or (str/blank? path) (contains? error-paths path))
-                    acc
-                    (let [from-ns (sym->str (:from vu))
-                          from-var (sym->str (:from-var vu))
-                          to-ns (sym->str (:to vu))
-                          to-var (sym->str (:name vu))
-                          alias-str (sym->str (:alias vu))
-                          lang (or (:lang vu) (default-lang-for-path path))
-                          loc (location-from-kondo vu)
-                          dedup-key [path from-ns from-var to-ns to-var alias-str (:line loc) (:col loc)]]
-                      (update acc dedup-key
-                              (fn [existing]
-                                (if existing
-                                  (update existing :langs conj lang)
-                                  (cond-> {:path path
-                                           :from-ns from-ns
-                                           :to-ns to-ns
-                                           :to-var to-var
-                                           :langs #{lang}
-                                           :location loc}
-                                    from-var (assoc :from-var from-var)
-                                    alias-str (assoc :alias alias-str)))))))))
-              {})
-             vals
-             (sort-by (fn [u] [(:path u)
-                               (get-in u [:location :line] 0)
-                               (get-in u [:location :col] 0)
-                               (or (:from-ns u) "")
-                               (or (:from-var u) "")
-                               (or (:to-ns u) "")
-                               (or (:to-var u) "")]))
-             vec)]
-    {:namespaces namespaces
-     :requires requires
-     :definitions definitions
-     :var-usages var-usages
-     :errors errors}))
+;; ---------------------------------------------------------------------------
+;; Rule-to-unit expansion
+;; ---------------------------------------------------------------------------
 
 (defn- build-symbol-unit-ids
   "Assign deterministic unit-ids for a sequence of symbol items in a single
@@ -539,15 +384,13 @@
 (defn- definition-usage-key
   [d]
   (let [path (selector/normalize-path (:path d))
+        parsed (when-let [s (:symbol d)]
+                 (selector/split-qualified-symbol s))
         ns-str (or (:ns d)
-                   (when-let [s (:symbol d)]
-                     (when-let [idx (str/index-of s "/")]
-                       (subs s 0 idx))))
+                   (when (:sep parsed) (:module parsed)))
         name-str (or (:name d)
-                     (when-let [s (:symbol d)]
-                       (if-let [idx (str/index-of s "/")]
-                         (subs s (inc idx))
-                         s)))]
+                     (when parsed
+                       (if (:sep parsed) (:name parsed) (:module parsed))))]
     [path ns-str name-str]))
 
 (defn- index-var-usages-by-def
@@ -613,7 +456,7 @@
       (boolean
        (some (fn [u]
                (when (usage-belongs-to-definition? d u)
-                 (let [qualified (str (:to-ns u) "/" (:to-var u))]
+                 (let [qualified (qualified-symbol (:to-ns u) (:to-var u) (or (:langs u) (:path u)))]
                    (some #(selector/var-matches-pattern? qualified %) call-patterns))))
              usages)))))
 
@@ -625,7 +468,7 @@
     true
     (let [sym (or (:symbol d)
                   (when (and (:ns d) (:name d))
-                    (str (:ns d) "/" (:name d)))
+                    (qualified-symbol (:ns d) (:name d) (or (:langs d) (:path d))))
                   (:name d))]
       (boolean
        (some #(selector/symbol-matches-name-pattern? sym %) name-patterns)))))
@@ -677,7 +520,7 @@
                                   (seq (:arglists d)) (assoc :arglists (:arglists d)))
                         :content (:source d)}
                  (some? rule-context) (assoc :context rule-context))))))
-       (filter clojure-file? matched-paths))
+       (filter supported-code-file? matched-paths))
 
       :docstring
       (mapcat
@@ -730,7 +573,7 @@
                  (and include-doc-location? (some? (:doc-location item)))
                  (assoc :doc-location (:doc-location item))
                  (some? rule-context) (assoc :context rule-context))))))
-       (filter clojure-file? matched-paths))
+       (filter supported-code-file? matched-paths))
 
       ;; Unknown / unsupported scopes pass through to fail-closed bthreads.
       (for [matched-path matched-paths
@@ -744,16 +587,17 @@
 
 (defn resolve-rule-scoped-targets
   "Resolve target units for a single RULE across :file, :public-fn, :fn, or
-   :docstring scopes against normalized FACTS ({:files :clojure :changed-lines}).
+   :docstring scopes against normalized FACTS ({:files :code/:clojure :changed-lines}).
    Used by scoped deterministic checks such as :forbid-patterns."
-  [rule {:keys [files clojure changed-lines]}]
-  (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
+  [rule {:keys [files changed-lines] :as facts}]
+  (let [cf (code-facts facts)
+        files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
         idx {:files-by-path files-by-path
              :all-paths (vec (sort (keys files-by-path)))
-             :defs-by-path (group-by :path (:definitions clojure))
-             :ns-by-path (group-by :path (:namespaces clojure))
-             :usages-by-def (index-var-usages-by-def (:var-usages clojure))
-             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+             :defs-by-path (group-by :path (:definitions cf))
+             :ns-by-path (group-by :path (:namespaces cf))
+             :usages-by-def (index-var-usages-by-def (:var-usages cf))
+             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors cf))
              :changed-by-path (when (map? changed-lines)
                                 (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
              :resolved-contexts nil
@@ -762,22 +606,23 @@
 
 (defn resolve-rule-units
   "Expand configured semantic RULES against normalized FACTS
-   ({:files :contexts :clojure :changed-lines}) into an ordered vector of
+   ({:files :contexts :code/:clojure :changed-lines}) into an ordered vector of
    evaluation units {:unit-id :rule :target :content :context} (or fail-closed
-   {:extraction-error ...} units when a matched Clojure file failed to parse).
+   {:extraction-error ...} units when a matched source file failed to parse).
    When a rule specifies :names and/or :calls, symbol scopes (:public-fn, :fn,
    :docstring) are filtered to matching definitions.
    When :changed-lines is present (Git hunk diff mode), symbol scopes
    (:public-fn, :fn, :docstring) are filtered to definitions overlapping a
    changed hunk."
-  [rules {:keys [files contexts clojure changed-lines]}]
-  (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
+  [rules {:keys [files contexts changed-lines] :as facts}]
+  (let [cf (code-facts facts)
+        files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
         idx {:files-by-path files-by-path
              :all-paths (vec (sort (keys files-by-path)))
-             :defs-by-path (group-by :path (:definitions clojure))
-             :ns-by-path (group-by :path (:namespaces clojure))
-             :usages-by-def (index-var-usages-by-def (:var-usages clojure))
-             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+             :defs-by-path (group-by :path (:definitions cf))
+             :ns-by-path (group-by :path (:namespaces cf))
+             :usages-by-def (index-var-usages-by-def (:var-usages cf))
+             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors cf))
              :changed-by-path (when (map? changed-lines)
                                 (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
              :resolved-contexts (or contexts {})

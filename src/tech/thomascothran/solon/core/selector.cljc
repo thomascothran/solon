@@ -191,52 +191,110 @@
                 :else false))]
       (step 0 0))))
 
+(defn split-qualified-symbol
+  "Split a qualified symbol string into {:module <str> :name <str-or-nil> :sep :# | :/ | nil}.
+   Uses '#' first (JS/TS module#member, e.g. 'src/db.ts#execute', '@prisma/client#PrismaClient',
+   'src/svc.ts#OrderService.#secret') and falls back to '/' (Clojure ns/var)."
+  [sym-str]
+  (when (string? sym-str)
+    (if-let [hash-idx (str/index-of sym-str "#")]
+      {:module (subs sym-str 0 hash-idx)
+       :name (subs sym-str (inc hash-idx))
+       :sep :#}
+      (if-let [slash-idx (str/index-of sym-str "/")]
+        {:module (subs sym-str 0 slash-idx)
+         :name (subs sym-str (inc slash-idx))
+         :sep :/}
+        {:module sym-str
+         :name nil
+         :sep nil}))))
+
+(defn- path-like-module?
+  [s]
+  (or (str/includes? s "/")
+      (str/includes? s ":")
+      (str/starts-with? s "@")))
+
 (defn ns-matches-pattern?
-  "Return true when namespace string NS-STR matches dot-delimited glob PATTERN.
-   Supports '*' (single segment / intra-segment wildcard) and '**' (zero or
-   more dot segments)."
+  "Return true when namespace or module string NS-STR matches glob PATTERN.
+   - Clojure namespaces (dot-delimited, no '/', ':', or leading '@'):
+     supports '*' (single segment / intra-segment wildcard) and '**' (zero or
+     more dot segments).
+   - Path/package/built-in module IDs (containing '/', ':', or leading '@',
+     e.g. 'src/infra/db.ts', '@prisma/client', 'node:fs/promises'):
+     uses '/' path-segment globbing with '*' and '**' (plus 'prefix:**' for
+     protocol-prefixed built-ins such as 'node:**')."
   [ns-str pattern]
   (when (and (string? ns-str) (string? pattern)
              (not (str/blank? ns-str)) (not (str/blank? pattern)))
-    (match-segments? (str/split ns-str #"\.")
-                     (str/split (str/trim pattern) #"\."))))
+    (let [trimmed (str/trim pattern)]
+      (cond
+        (or (= trimmed "**") (= trimmed ns-str))
+        true
+
+        (str/ends-with? trimmed ":**")
+        (let [prefix (subs trimmed 0 (- (count trimmed) 2))]
+          (str/starts-with? ns-str prefix))
+
+        (or (path-like-module? ns-str) (path-like-module? trimmed))
+        (match-segments? (str/split ns-str #"/")
+                         (str/split trimmed #"/"))
+
+        :else
+        (match-segments? (str/split ns-str #"\.")
+                         (str/split trimmed #"\."))))))
 
 (defn var-matches-pattern?
-  "Return true when qualified var string 'ns/name' matches PATTERN.
-   If PATTERN contains '/', matches ns via ns-matches-pattern? and var name
-   via segment glob; otherwise matches the namespace portion via ns-matches-pattern?."
+  "Return true when qualified symbol string ('ns/name' for Clojure or
+   'module#member' for JS/TS) matches PATTERN.
+   - If PATTERN contains '#', splits PATTERN on '#' and matches module via
+     ns-matches-pattern? and member via segment glob.
+   - Else if PATTERN contains '/' and VAR-STR is not '#'-qualified, splits
+     PATTERN on '/' (Clojure 'ns/name' semantics).
+   - Otherwise matches the module/namespace portion via ns-matches-pattern?."
   [var-str pattern]
   (when (and (string? var-str) (string? pattern)
              (not (str/blank? var-str)) (not (str/blank? pattern)))
     (let [trimmed (str/trim pattern)
-          slash-v (str/index-of var-str "/")
-          v-ns (if slash-v (subs var-str 0 slash-v) var-str)
-          v-name (when slash-v (subs var-str (inc slash-v)))
-          slash-p (str/index-of trimmed "/")]
-      (if slash-p
+          {:keys [module name sep]} (split-qualified-symbol var-str)
+          hash-p (str/index-of trimmed "#")
+          slash-p (when-not hash-p (str/index-of trimmed "/"))]
+      (cond
+        hash-p
+        (let [p-mod (subs trimmed 0 hash-p)
+              p-name (subs trimmed (inc hash-p))]
+          (and (ns-matches-pattern? module p-mod)
+               (some? name)
+               (or (= p-name "**")
+                   (segment-matches? name p-name))))
+
+        (and slash-p (not= sep :#))
         (let [p-ns (subs trimmed 0 slash-p)
               p-name (subs trimmed (inc slash-p))]
-          (and (ns-matches-pattern? v-ns p-ns)
-               (some? v-name)
+          (and (ns-matches-pattern? module p-ns)
+               (some? name)
                (or (= p-name "**")
-                   (segment-matches? v-name p-name))))
-        (ns-matches-pattern? v-ns trimmed)))))
+                   (segment-matches? name p-name))))
+
+        :else
+        (ns-matches-pattern? module trimmed)))))
 
 (defn symbol-matches-name-pattern?
-  "Return true when qualified symbol string 'ns/name' (or bare 'name') matches
-   PATTERN.
-   If PATTERN contains '/', matches ns via ns-matches-pattern? and var name via
-   segment glob (e.g. '**/make-bthreads', 'app.io/*-handler*').
-   If PATTERN has no '/', matches the var name directly via segment glob
-   (e.g. 'make-bthreads', '*-handler*')."
+  "Return true when qualified symbol string ('ns/name', 'module#member', or
+   bare 'name') matches PATTERN.
+   - If PATTERN contains '#' or '/', delegates to var-matches-pattern?
+     (e.g. '**/make-bthreads', 'app.io/*-handler*', 'src/handlers/**#*Handler').
+   - Otherwise matches the bare symbol/member name directly via segment glob
+     (e.g. 'make-bthreads', '*-handler*', '*.placeOrder')."
   [sym-str pattern]
   (when (and (string? sym-str) (string? pattern)
              (not (str/blank? sym-str)) (not (str/blank? pattern)))
     (let [trimmed (str/trim pattern)]
-      (if (str/includes? trimmed "/")
+      (if (or (str/includes? trimmed "#")
+              (str/includes? trimmed "/"))
         (var-matches-pattern? sym-str trimmed)
-        (let [slash-v (str/index-of sym-str "/")
-              v-name (if slash-v (subs sym-str (inc slash-v)) sym-str)]
+        (let [{:keys [module name sep]} (split-qualified-symbol sym-str)
+              v-name (if sep name module)]
           (and (not (str/blank? v-name))
                (or (= trimmed "**")
                    (segment-matches? v-name trimmed))))))))

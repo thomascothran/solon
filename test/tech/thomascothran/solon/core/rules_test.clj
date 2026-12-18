@@ -395,4 +395,83 @@
       (let [f (first findings)]
         (is (= "app.core" (get-in f [:target :symbol])))
         (is (= :docstring (get-in f [:target :scope])))
-        (is (= {:line 3 :col 1 :end-line 3 :end-col 5} (get-in f [:target :location])))))))
+        (is (= {:line 3 :col 1 :end-line 3 :end-col 5} (get-in f [:target :location]))))))
+
+  (testing "JS/TS module encapsulation, barrel index.ts facades, forbid-var-usages, and call graphs"
+    (is (= {:module "orders" :subpath nil :facade? true}
+           (rules/parse-module-path "src/domain/*" "src/domain/orders.ts")))
+    (is (= {:module "orders" :subpath "index.ts" :facade? true}
+           (rules/parse-module-path "src/domain/*" "src/domain/orders/index.ts")))
+    (is (= {:module "orders" :subpath "index.mjs" :facade? true}
+           (rules/parse-module-path "src/domain/*" "src/domain/orders/index.mjs")))
+    (is (= {:module "orders" :subpath "internal/calc.ts" :facade? false}
+           (rules/parse-module-path "src/domain/*" "src/domain/orders/internal/calc.ts")))
+    (is (= {:module "orders" :subpath "internal/index.ts" :facade? false}
+           (rules/parse-module-path "src/domain/*" "src/domain/orders/internal/index.ts")))
+
+    (let [ts-facts {:namespaces [{:path "src/domain/orders/index.ts" :ns "src/domain/orders/index.ts" :langs #{:ts}}
+                                 {:path "src/domain/orders/internal.ts" :ns "src/domain/orders/internal.ts" :langs #{:ts}}
+                                 {:path "src/api/handler.ts" :ns "src/api/handler.ts" :langs #{:ts}}]
+                    :requires [{:path "src/api/handler.ts"
+                                :from "src/api/handler.ts"
+                                :to "src/domain/orders/index.ts"
+                                :langs #{:ts}
+                                :location {:line 1 :col 1}}
+                               {:path "src/api/handler.ts"
+                                :from "src/api/handler.ts"
+                                :to "src/domain/orders/internal.ts"
+                                :langs #{:ts}
+                                :location {:line 2 :col 1}}]
+                    :definitions [{:path "src/api/handler.ts"
+                                   :ns "src/api/handler.ts"
+                                   :name "handleOrder"
+                                   :symbol "src/api/handler.ts#handleOrder"
+                                   :kind :function :private? false :callable? true
+                                   :source "export function handleOrder() { return calc(); }"
+                                   :langs #{:ts}
+                                   :location {:line 4 :col 1 :end-line 4 :end-col 49}}
+                                  {:path "src/domain/orders/internal.ts"
+                                   :ns "src/domain/orders/internal.ts"
+                                   :name "calc"
+                                   :symbol "src/domain/orders/internal.ts#calc"
+                                   :kind :function :private? false :callable? true
+                                   :source "export function calc() { return eval('1'); }"
+                                   :langs #{:ts}
+                                   :location {:line 1 :col 1 :end-line 1 :end-col 45}}]
+                    :var-usages [{:path "src/api/handler.ts"
+                                  :from-ns "src/api/handler.ts"
+                                  :from-var "handleOrder"
+                                  :to-ns "src/domain/orders/internal.ts"
+                                  :to-var "calc"
+                                  :langs #{:ts}
+                                  :location {:line 4 :col 40}}
+                                 {:path "src/domain/orders/internal.ts"
+                                  :from-ns "src/domain/orders/internal.ts"
+                                  :from-var "calc"
+                                  :to-ns "global"
+                                  :to-var "eval"
+                                  :langs #{:ts}
+                                  :location {:line 1 :col 33}}]
+                    :errors []}
+          files [{:path "src/domain/orders/index.ts" :content "export { calc } from './internal';"}
+                 {:path "src/domain/orders/internal.ts" :content "export function calc() { return eval('1'); }"}
+                 {:path "src/api/handler.ts" :content "import ..."}]
+          cfg (config/resolve-config
+               {:rules [{:id :encap
+                         :files ["src/**/*.ts"]
+                         :check {:type :module-encapsulation
+                                 :module-pattern "src/domain/*"}}
+                        {:id :no-eval
+                         :files ["src/**/*.ts"]
+                         :check {:type :forbid-var-usages
+                                 :forbid ["global#eval"]}}]})
+          units (rules/resolve-deterministic-units (:rules cfg) {:files files :code ts-facts})
+          findings (vec (mapcat :findings units))
+          call-graph (rules/build-call-graph ts-facts)]
+      (is (= 2 (count findings)))
+      (is (= [:encap :no-eval] (mapv :rule-id findings)))
+      (is (= "src/domain/orders/internal.ts" (get-in findings [0 :evidence :to-path])))
+      (is (= "global#eval" (get-in findings [1 :evidence :to])))
+      (is (= "src/domain/orders/internal.ts#calc" (get-in findings [1 :evidence :from])))
+      (is (= ["src/domain/orders/internal.ts#calc"]
+             (mapv :to (get-in call-graph [:adj "src/api/handler.ts#handleOrder"])))))))

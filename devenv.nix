@@ -37,6 +37,8 @@ in
     pkgs.babashka
     pkgs.clj-kondo
     pkgs.git
+    pkgs.nodejs
+    pkgs.typescript
   ];
 
   # Run Solon CLI directly via Babashka

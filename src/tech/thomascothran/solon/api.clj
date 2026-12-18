@@ -18,7 +18,7 @@
             [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.report :as report]
             [tech.thomascothran.solon.core.rules :as rules]
-            [tech.thomascothran.solon.extractor.clojure :as clj-extractor]
+            [tech.thomascothran.solon.extractor.registry :as extractor-registry]
             [tech.thomascothran.solon.host.credentials :as creds]
             [tech.thomascothran.solon.host.fs :as host-fs]
             [tech.thomascothran.solon.host.git :as host-git]
@@ -334,10 +334,17 @@
    - :ai-handler     direct pavlov.io handler override for :solon/evaluate-model
    - :budget-fn      custom pre-flight budget guard
    - :http-post-fn   Hato-shaped HTTP stub passed as :post! to pavlov-ai
+   - :kondo-runner   optional custom clj-kondo runner fn
+   - :kondo-bin      optional clj-kondo executable path
+   - :ts-runner      optional custom JS/TS extractor runner fn
+   - :node-bin       optional Node executable path for JS/TS extraction (default \"node\")
+   - :ts-module-path optional explicit path to the typescript npm package
+   - :extractors     optional map of {lang-id extractor-fn} merged over default extractors
    - :kill-after     timeout ms (default 120000)"
   ([] (check! {}))
   ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
-            budget-fn kill-after kondo-runner kondo-bin plugins policy-fn policy-config]
+            budget-fn kill-after kondo-runner kondo-bin ts-runner node-bin ts-module-path
+            extractors plugins policy-fn policy-config]
      :or {root "."
           format :terminal
           dry-run? false
@@ -387,29 +394,33 @@
                                 (some? (:all-files git-extracted))
                                 (assoc :all-files (:all-files git-extracted)))
                               fs-extracted))
-           clojure-facts (when (and base-extracted
-                                    (facts/clojure-capabilities? capabilities))
-                           (let [source-files (or (:all-files base-extracted)
-                                                  (:files base-extracted))
-                                 plugin-wants-clj? (boolean
-                                                    (some #(facts/clojure-capabilities? (:capabilities %))
-                                                          resolved-plugins))
-                                 clj-files (if (or needs-graph? plugin-wants-clj?)
-                                             (->> source-files
-                                                  (filter #(facts/clojure-file? (:path %)))
-                                                  vec)
-                                             (facts/select-clojure-files (:rules resolved)
-                                                                         source-files))]
-                             (clj-extractor/extract-clojure-facts
-                              (cond-> {:files clj-files
-                                       :root root}
-                                kondo-runner (assoc :kondo-runner kondo-runner)
-                                kondo-bin (assoc :kondo-bin kondo-bin)))))
+           code-facts (when (and base-extracted
+                                 (facts/code-capabilities? capabilities))
+                        (let [source-files (or (:all-files base-extracted)
+                                               (:files base-extracted))
+                              plugin-wants-code? (boolean
+                                                  (some #(facts/code-capabilities? (:capabilities %))
+                                                        resolved-plugins))]
+                          (extractor-registry/extract-code-facts
+                           {:rules (:rules resolved)
+                            :source-files source-files
+                            :include-all? (or needs-graph? plugin-wants-code?)
+                            :root root
+                            :snapshot-paths (:snapshot-paths git-extracted)
+                            :config-files (or (:snapshot-configs git-extracted)
+                                              (:ts-configs git-extracted))
+                            :extractors extractors
+                            :extractor-opts {:kondo-runner kondo-runner
+                                             :kondo-bin kondo-bin
+                                             :ts-runner ts-runner
+                                             :node-bin node-bin
+                                             :ts-module-path ts-module-path}})))
            eff-git-scope (:git-scope git-extracted)
            eff-extract-fn (if extract-fn
                             extract-fn
                             (constantly (cond-> base-extracted
-                                          (some? clojure-facts) (assoc :clojure clojure-facts))))
+                                          (some? code-facts) (assoc :code code-facts
+                                                                    :clojure code-facts))))
            needs-ai? (or (rules-need-model? resolved)
                          (some? (:provider opts))
                          (some? (:mock-responses opts))

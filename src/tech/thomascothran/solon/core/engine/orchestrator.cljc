@@ -156,6 +156,7 @@
        (fn [{:keys [event]}]
          (let [extracted-facts (cond-> {:files (:files event)
                                         :contexts (or (:contexts event) {})}
+                                 (some? (:code event))          (assoc :code (:code event))
                                  (some? (:clojure event))       (assoc :clojure (:clojure event))
                                  (some? (:all-files event))     (assoc :all-files (:all-files event))
                                  (some? (:changed-lines event)) (assoc :changed-lines (:changed-lines event)))

@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts :as facts]
+            [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector]))
 
 ;; ---------------------------------------------------------------------------
@@ -75,7 +76,9 @@
 (defn parse-module-path
   "Given a :module-pattern ending with '/*' (e.g. 'src/**/domain/*') and a
    repo-relative file PATH, return {:module <name> :subpath <rel-or-nil> :facade? <bool>}
-   or nil if PATH is not part of any module under MODULE-PATTERN."
+   or nil if PATH is not part of any module under MODULE-PATTERN.
+   Recognizes all extensions registered in core.lang and treats registered
+   top-level barrel facade files (e.g. '<module>/index.ts') as module facades."
   [module-pattern path]
   (when (and (string? module-pattern) (string? path))
     (let [norm-pat (selector/normalize-path module-pattern)
@@ -85,13 +88,15 @@
               prefix-re (if (str/blank? prefix)
                           ""
                           (str (path-prefix-glob->regex prefix) "/"))
-              re (re-pattern (str "^" prefix-re "([^/]+)(?:/(.*)|\\.(?:clj|cljs|cljc|bb))$"))]
+              ext-alt (lang/extension-regex-alternation)
+              re (re-pattern (str "^" prefix-re "([^/]+)(?:/(.*)|\\.(?:" ext-alt "))$"))]
           (when-let [m (re-matches re norm-path)]
             (let [mod-name (nth m 1)
-                  subpath (nth m 2)]
+                  subpath (nth m 2)
+                  barrel-facade? (boolean (lang/barrel-subpath? subpath))]
               {:module mod-name
                :subpath subpath
-               :facade? (nil? subpath)})))))))
+               :facade? (or (nil? subpath) barrel-facade?)})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic Rules
@@ -219,11 +224,12 @@
         matched-set (set matched-paths)]
     (->> (:var-usages clojure-facts)
          (filter #(contains? matched-set (:path %)))
-         (keep (fn [{:keys [path from-ns from-var to-ns to-var location]}]
+         (keep (fn [{:keys [path from-ns from-var to-ns to-var langs location]}]
                  (when (and to-ns to-var)
-                   (let [target-var (str to-ns "/" to-var)
+                   (let [lang-hint (or langs path)
+                         target-var (facts/qualified-symbol to-ns to-var lang-hint)
                          caller-sym (cond
-                                      (and from-ns from-var) (str from-ns "/" from-var)
+                                      (and from-ns from-var) (facts/qualified-symbol from-ns from-var lang-hint)
                                       from-ns from-ns
                                       :else nil)
                          forbidden? (some #(var-matches-pattern? target-var %) forbid)
@@ -311,10 +317,10 @@
            (persistent! acc))))))
 
 (defn- compute-match-location
-  [base-loc docstring-literal? line-starts start end]
+  [base-loc docstring-col-offset line-starts start end]
   (let [base-line (or (:line base-loc) 1)
         base-col (or (:col base-loc) 1)
-        first-line-col-offset (if docstring-literal? (inc base-col) base-col)
+        first-line-col-offset (+ base-col (or docstring-col-offset 0))
         start-li (index->line-idx line-starts start)
         start-ls (nth line-starts start-li)
         abs-line (+ base-line start-li)
@@ -371,7 +377,10 @@
                                   (= scope :file) {:line 1 :col 1}
                                   (= scope :docstring) doc-loc
                                   :else (:location target))
-                       docstring-literal? (and (= scope :docstring) (some? doc-loc))]
+                       doc-col-offset (if (and (= scope :docstring)
+                                               (some? doc-loc))
+                                        (lang/docstring-col-offset (:path target))
+                                        0)]
                    (->> compiled-forbid
                         (mapcat
                          (fn [{:keys [raw re]}]
@@ -382,7 +391,7 @@
                                                   (boolean (some #(re-find % enclosing) compiled-allow)))]
                                 (when-not allowed?
                                   (let [loc (if use-offset?
-                                              (compute-match-location base-loc docstring-literal? line-starts start end)
+                                              (compute-match-location base-loc doc-col-offset line-starts start end)
                                               (:location target))
                                         display-match (truncate-match match 120)
                                         finding-target (cond-> (dissoc target :missing-docstring?)
@@ -413,22 +422,23 @@
 
 (defn evaluate-deterministic-rule
   "Evaluate a single deterministic rule purely against normalized FACTS
-   ({:files :all-files :clojure :changed-lines}). Returns evaluation unit specs
+   ({:files :all-files :code/:clojure :changed-lines}). Returns evaluation unit specs
    ready to be emitted by deterministic unit bthreads (zero decision-model calls)."
-  [rule {:keys [files all-files clojure] :as facts}]
+  [rule {:keys [files all-files] :as facts}]
   (let [rule-id (:id rule)
-        check (:check rule)]
+        check (:check rule)
+        cf (facts/code-facts facts)]
     (if (= :forbid-patterns (:type check))
       (evaluate-forbid-patterns-units rule facts)
       (let [affected-paths (->> files (map (comp selector/normalize-path :path)) distinct sort vec)
             full-paths (if (seq all-files)
                          (->> all-files (map (comp selector/normalize-path :path)) distinct sort vec)
                          affected-paths)
-            matched-affected (vec (filter facts/clojure-file?
+            matched-affected (vec (filter facts/supported-code-file?
                                           (selector/select-files (:files rule) affected-paths)))
-            ns->paths (build-ns->paths clojure)
+            ns->paths (build-ns->paths cf)
             ;; For :module-encapsulation in Git diff mode, also inspect callers in full-paths
-            ;; that require a namespace defined in an affected file (catches moving a file private).
+            ;; that require a namespace/module defined in an affected file (catches moving a file private).
             extra-encap-callers
             (when (and (= :module-encapsulation (:type check))
                        (seq all-files)
@@ -436,27 +446,27 @@
               (let [affected-set (set affected-paths)
                     affected-ns (set (keep (fn [{:keys [path ns]}]
                                              (when (contains? affected-set path) ns))
-                                           (:namespaces clojure)))
-                    matched-all-set (set (filter facts/clojure-file?
+                                           (:namespaces cf)))
+                    matched-all-set (set (filter facts/supported-code-file?
                                                  (selector/select-files (:files rule) full-paths)))]
-                (->> (:requires clojure)
+                (->> (:requires cf)
                      (keep (fn [{:keys [path to]}]
                              (when (and (contains? affected-ns to)
                                         (contains? matched-all-set path))
                                path)))
                      distinct)))
             target-paths (vec (sort (distinct (concat matched-affected extra-encap-callers))))
-            errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+            errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors cf))
             valid-paths (vec (remove #(contains? errors-by-path %) target-paths))
             findings (case (:type check)
                        :forbid-requires
-                       (evaluate-forbid-requires rule clojure valid-paths ns->paths)
+                       (evaluate-forbid-requires rule cf valid-paths ns->paths)
 
                        :module-encapsulation
-                       (evaluate-module-encapsulation rule clojure valid-paths ns->paths)
+                       (evaluate-module-encapsulation rule cf valid-paths ns->paths)
 
                        :forbid-var-usages
-                       (evaluate-forbid-var-usages rule clojure valid-paths)
+                       (evaluate-forbid-var-usages rule cf valid-paths)
 
                        [])
             findings-by-path (group-by #(get-in % [:target :path]) findings)]
@@ -502,7 +512,7 @@
                            (:namespaces clojure-facts))
         ns->paths (build-ns->paths clojure-facts)
         nodes (reduce (fn [acc [p content]]
-                        (if (facts/clojure-file? p)
+                        (if (facts/supported-code-file? p)
                           (let [{:keys [ns location]} (get ns-by-path p)]
                             (assoc acc p (cond-> {:node-id p
                                                   :path p
@@ -562,9 +572,10 @@
                           acc))
                       {}
                       (:definitions clojure-facts))
-        adj (reduce (fn [acc {:keys [path from-ns from-var to-ns to-var location]}]
-                      (let [from-sym (when (and from-ns from-var) (str from-ns "/" from-var))
-                            to-sym (when (and to-ns to-var) (str to-ns "/" to-var))]
+        adj (reduce (fn [acc {:keys [path from-ns from-var to-ns to-var langs location]}]
+                      (let [lang-hint (or langs path)
+                            from-sym (facts/qualified-symbol from-ns from-var lang-hint)
+                            to-sym (facts/qualified-symbol to-ns to-var lang-hint)]
                         (if (and from-sym to-sym
                                  (not= from-sym to-sym)
                                  (contains? nodes from-sym)
@@ -636,15 +647,16 @@
 
 (defn plan-graph-rule
   "Plan a hybrid transitive :graph rule against normalized FACTS
-   ({:files :all-files :contexts :clojure :changed-lines}).
+   ({:files :all-files :contexts :code/:clojure :changed-lines}).
 
    Returns a plan map with:
    - :rule, :graph, :roots (in-scope protected root node-ids)
    - :leaf-units (declarative units for leaf classification with :suppress-findings? true)
    - :error-units (fail-closed parse-error units for broken files)
    - :summary-unit-id ([rule-id :graph-propagation])"
-  [rule {:keys [files all-files contexts clojure changed-lines]}]
-  (let [rule-id (:id rule)
+  [rule {:keys [files all-files contexts changed-lines] :as facts}]
+  (let [cf (facts/code-facts facts)
+        rule-id (:id rule)
         graph-spec (:graph rule)
         edges-kind (or (:edges graph-spec) :require)
         include-self? (if (contains? graph-spec :include-self?) (:include-self? graph-spec) true)
@@ -652,8 +664,8 @@
         leaves-patterns (:leaves graph-spec)
         source-files (if (seq all-files) all-files files)
         graph (if (= edges-kind :call)
-                (build-call-graph clojure)
-                (build-require-graph clojure source-files))
+                (build-call-graph cf)
+                (build-require-graph cf source-files))
         nodes (:nodes graph)
         adj (:adj graph)
         all-paths (->> source-files (map (comp selector/normalize-path :path)) distinct sort vec)
@@ -662,7 +674,7 @@
                         (and (seq all-files) (not= affected-paths all-paths)))
         changed-by-path (when (map? changed-lines)
                           (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
-        matched-root-paths (set (filter facts/clojure-file?
+        matched-root-paths (set (filter facts/supported-code-file?
                                         (selector/select-files (:files rule) all-paths)))
         all-root-ids
         (if (= edges-kind :call)
@@ -732,8 +744,8 @@
                     :suppress-findings? true
                     :leaf-node-id nid}
              (some? rule-context) (assoc :context rule-context))))
-        ;; Fail closed on parse errors in matched roots or affected Clojure files
-        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+        ;; Fail closed on parse errors in matched roots or affected source files
+        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors cf))
         error-paths (sort (distinct (filter #(contains? errors-by-path %)
                                             (concat matched-root-paths affected-paths))))
         error-units

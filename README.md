@@ -182,6 +182,16 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 - **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
 - **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
 
+#### JavaScript & TypeScript Support
+
+Solon supports full symbol, import, call, JSDoc, module-encapsulation, and transitive-graph analysis for `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts` files via a bundled Node + TypeScript Compiler API extractor (`resources/solon/ts_extractor.mjs`):
+
+- **On-demand dispatch:** Pure Clojure runs never spawn `node`, and pure JS/TS runs never spawn `clj-kondo`. Mixed Clojure + JS/TS repositories run both extractors and merge normalized facts seamlessly.
+- **`typescript` lookup:** Resolves `:ts-module-path` / `SOLON_TS_PATH` → `<root>/node_modules/typescript` → global/`PATH` `typescript`, failing closed with exit `2` if unavailable (never auto-downloads from npm).
+- **Module & symbol syntax:** Internal modules use normalized repo-relative paths (`"src/infra/db.ts"`); external packages keep specifiers (`"node:fs"`, `"@prisma/client"`). Qualified JS/TS symbols use `#` (`"src/infra/db.ts#execute"`, `"src/service/orders.ts#OrderService.placeOrder"`, `"node:fs#readFileSync"`, `"global#eval"`), while bare `:names` patterns (`"loadOrder"`, `"*.placeOrder"`, `"*Handler"`) work identically across Clojure and JS/TS.
+- **`tsconfig.json` & barrel facades:** Honors `tsconfig.json`/`jsconfig.json` `baseUrl` and `paths` aliases against the active Git snapshot (supporting `--commit`, `--diff`, `--base`, and `--staged` without requiring `node_modules`), and treats `<module>/index.<ext>` barrel files as module facades for `:module-encapsulation`.
+- **Visibility & JSDoc:** `:public-fn` selects exported functions/arrow functions and `public` methods on exported classes (`private`, `#private`, and `protected` methods are treated as private and included under `:fn`). `:docstring` extracts file-level and callable JSDoc blocks with exact spans.
+
 #### Call- and Name-Filtered Function Selection (`:calls`, `:names`)
 
 - **Call filter (`:calls`):** Accepts a non-empty vector of var patterns using the same glob semantics as `:forbid-var-usages` (exact `ns/var`, single-segment `*`, or namespace `**`). A function is selected iff it matches `:files` and `:scope` and directly references at least one matching var (including aliased calls, `:refer` calls, higher-order references, and `(def f (fn ...))`).
@@ -281,7 +291,7 @@ bb solon --staged --strict
 - Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, `solon.edn :ignore`, and `--root` subdirectory scoping still apply.
 - Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
 - **Hunk-level symbol filtering:** In Git-scoped mode, symbol scopes (`:public-fn`, `:fn`, `:docstring`) automatically filter to definitions overlapping changed diff hunks rather than re-evaluating untouched functions in the same file.
-- **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure files from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.
+- **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure and JS/TS files (plus `tsconfig.json`/`jsconfig.json`) from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.
 - Active Git scope metadata is included in terminal, Markdown, EDN, and JSON reports.
 
 ### Library API (Babashka / Clojure)

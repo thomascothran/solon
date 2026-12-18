@@ -9,7 +9,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [tech.thomascothran.solon.core.config :as config]
-            [tech.thomascothran.solon.core.facts :as facts]
+            [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector]
             [tech.thomascothran.solon.host.fs :as host-fs])
   (:import [java.io ByteArrayOutputStream File IOException InputStream]
@@ -710,10 +710,14 @@
                                                     :all
                                                     h)]))))
                             entries)
+        file-paths (map :path files)
+        needs-snapshot-paths? (lang/needs-snapshot-paths-for-paths? file-paths)
+        listed-source-paths (when (or load-graph-context? needs-snapshot-paths?)
+                              (list-source-files source-ctx))
         all-files (when load-graph-context?
-                    (let [all-rel-paths (->> (list-source-files source-ctx)
-                                             (filter facts/clojure-file?)
-                                             (concat (map :path files))
+                    (let [all-rel-paths (->> listed-source-paths
+                                             (filter lang/supported-code-file?)
+                                             (concat file-paths)
                                              distinct
                                              sort)]
                       (->> all-rel-paths
@@ -726,9 +730,24 @@
                                          {:path root-rel
                                           :content content})))))
                            vec)))
+        config-filenames (lang/snapshot-config-files-for-paths
+                          (concat file-paths (map :path all-files)))
+        snapshot-configs (when (seq config-filenames)
+                           (reduce (fn [acc cfg-name]
+                                     (if-some [content (or (get files-by-root-rel cfg-name)
+                                                           (read-source-file-content
+                                                            source-ctx
+                                                            (root-rel->repo-rel root-prefix cfg-name)))]
+                                       (assoc acc cfg-name content)
+                                       acc))
+                                   {}
+                                   config-filenames))
         contexts (resolve-git-contexts source-ctx context-specs)]
     (cond-> {:git-scope (assoc git-scope :affected-files (count files))
              :files files
              :changed-lines changed-lines
              :contexts contexts}
-      (some? all-files) (assoc :all-files all-files))))
+      (some? all-files)           (assoc :all-files all-files)
+      (seq listed-source-paths)   (assoc :snapshot-paths (vec listed-source-paths))
+      (seq snapshot-configs)      (assoc :snapshot-configs snapshot-configs
+                                         :ts-configs snapshot-configs))))

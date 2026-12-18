@@ -14,7 +14,9 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [edamame.core :as edamame]
-            [tech.thomascothran.solon.core.facts :as facts]
+            [tech.thomascothran.solon.core.facts.clojure :as facts-clj]
+            [tech.thomascothran.solon.core.facts.common :as facts-common]
+            [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector])
   (:import [java.io IOException]))
 
@@ -71,7 +73,7 @@
 (defn- slice-or-pr
   [content form]
   (or (when-let [loc (loc->location (::loc (meta form)))]
-        (facts/slice-source content loc))
+        (facts-common/slice-source content loc))
       (pr-str (unwrap-nodes form))))
 
 (defn- fn-arglists
@@ -379,19 +381,15 @@
 
 (defn extract-clojure-facts
   "Extract normalized :clojure facts from a sequence of file maps {:path :content}.
-   Non-Clojure files are ignored. Returns the canonical :clojure map produced by
-   core.facts/normalize-clojure-analysis."
+   Non-Clojure files are ignored. Returns the canonical code fact map produced by
+   core.facts.clojure/normalize-clojure-analysis."
   [{:keys [files root kondo-runner kondo-bin]}]
   (let [clj-files (->> files
                        (map #(update % :path selector/normalize-path))
-                       (filter #(facts/clojure-file? (:path %)))
+                       (filter #(lang/lang-file? :clojure (:path %)))
                        vec)]
     (if (empty? clj-files)
-      {:namespaces []
-       :requires []
-       :definitions []
-       :var-usages []
-       :errors []}
+      (facts-common/empty-code-facts)
       (let [ast-by-path (into {}
                               (map (fn [{:keys [path content]}]
                                      [path (inspect-file-forms path content)]))
@@ -401,7 +399,7 @@
                             :root root
                             :kondo-runner kondo-runner
                             :kondo-bin kondo-bin})]
-        (facts/normalize-clojure-analysis
+        (facts-clj/normalize-clojure-analysis
          {:files clj-files
           :analysis analysis
           :ast-by-path ast-by-path

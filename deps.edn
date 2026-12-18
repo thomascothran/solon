@@ -1,4 +1,4 @@
-{:paths ["src"]
+{:paths ["src" "resources"]
  :deps {babashka/fs {:mvn/version "0.5.33"}
         borkdude/edamame {:mvn/version "1.5.37"}
         tech.thomascothran/pavlov-ai {:mvn/version "4.0.52"}}

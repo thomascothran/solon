@@ -419,3 +419,102 @@
                       :names ["*-handler*"]
                       :calls ["next.jdbc/execute!"]
                       :check {:type :forbid-patterns :forbid ["\\(throw\\b"]}}]})))))
+
+(deftest normalize-ts-analysis-and-unit-expansion-test
+  (testing "js-ts-file? and supported-code-file? recognize all JS/TS extensions"
+    (doseq [p ["src/a.js" "src/a.jsx" "src/a.mjs" "src/a.cjs"
+               "src/a.ts" "src/a.tsx" "src/a.mts" "src/a.cts"]]
+      (is (true? (facts/js-ts-file? p)))
+      (is (true? (facts/supported-code-file? p))))
+    (is (false? (facts/js-ts-file? "src/a.clj")))
+    (is (false? (facts/js-ts-file? "docs/readme.md")))
+    (is (true? (facts/supported-code-file? "src/a.clj"))))
+
+  (testing "normalize-ts-analysis slices source, excludes broken files, and resolves :public-fn/:fn/:docstring/:names/:calls"
+    (let [orders-src (str "/** @file Orders service. */\n"
+                          "import { execute as runSql } from \"../infra/db\";\n"
+                          "/** Loads an order. */\n"
+                          "export function loadOrder(id: string) {\n"
+                          "  return runSql(id);\n"
+                          "}\n"
+                          "function helper(x: string) { return x; }\n")
+          ts-facts (facts/normalize-ts-analysis
+                    {:files [{:path "src/service/orders.ts" :content orders-src}
+                             {:path "src/broken.ts" :content "export function broken("}]
+                     :analysis {:namespaces [{:path "src/service/orders.ts"
+                                              :ns "src/service/orders.ts"
+                                              :doc "@file Orders service."
+                                              :lang "ts"
+                                              :location {:line 1 :col 1 :end-line 7 :end-col 41}
+                                              :doc-location {:line 1 :col 1 :end-line 1 :end-col 29}}]
+                                :requires [{:path "src/service/orders.ts"
+                                            :from "src/service/orders.ts"
+                                            :to "src/infra/db.ts"
+                                            :lang "ts"
+                                            :location {:line 2 :col 1 :end-line 2 :end-col 49}}]
+                                :definitions [{:path "src/service/orders.ts"
+                                               :ns "src/service/orders.ts"
+                                               :name "loadOrder"
+                                               :symbol "src/service/orders.ts#loadOrder"
+                                               :kind "function"
+                                               :private? false
+                                               :callable? true
+                                               :doc "Loads an order."
+                                               :arglists ["(id: string)"]
+                                               :lang "ts"
+                                               :location {:line 4 :col 1 :end-line 6 :end-col 2}
+                                               :doc-location {:line 3 :col 1 :end-line 3 :end-col 24}}
+                                              {:path "src/service/orders.ts"
+                                               :ns "src/service/orders.ts"
+                                               :name "helper"
+                                               :symbol "src/service/orders.ts#helper"
+                                               :kind "function"
+                                               :private? true
+                                               :callable? true
+                                               :doc nil
+                                               :lang "ts"
+                                               :location {:line 7 :col 1 :end-line 7 :end-col 41}}]
+                                :var-usages [{:path "src/service/orders.ts"
+                                              :from-ns "src/service/orders.ts"
+                                              :from-var "loadOrder"
+                                              :to-ns "src/infra/db.ts"
+                                              :to-var "execute"
+                                              :alias "runSql"
+                                              :lang "ts"
+                                              :location {:line 5 :col 10 :end-line 5 :end-col 16}}]
+                                :errors [{:path "src/broken.ts"
+                                          :message "Unexpected EOF"
+                                          :location {:line 1 :col 24}}]}})
+          facts-map {:files [{:path "src/service/orders.ts" :content orders-src}
+                             {:path "src/broken.ts" :content "export function broken("}]
+                     :code ts-facts}]
+      (is (= 1 (count (:errors ts-facts))))
+      (is (= :solon/parse-error (get-in ts-facts [:errors 0 :type])))
+      (is (= "export function loadOrder(id: string) {\n  return runSql(id);\n}"
+             (get-in ts-facts [:definitions 0 :source])))
+
+      (let [pub-units (facts/resolve-rule-units
+                       [{:id :pub :scope :public-fn :files ["src/**/*.ts"]}]
+                       facts-map)
+            call-units (facts/resolve-rule-units
+                        [{:id :db-calls :scope :fn :files ["src/**/*.ts"]
+                          :calls ["src/infra/**#execute"]}]
+                        facts-map)
+            name-units (facts/resolve-rule-units
+                        [{:id :by-name :scope :fn :files ["src/**/*.ts"]
+                          :names ["load*"]}]
+                        facts-map)
+            doc-units (facts/resolve-rule-units
+                       [{:id :docs :scope :docstring :files ["src/service/orders.ts"]}]
+                       facts-map)]
+        (is (= 2 (count pub-units)))
+        (is (= :solon/parse-error (get-in pub-units [0 :extraction-error :type])))
+        (is (= "src/service/orders.ts#loadOrder" (get-in pub-units [1 :target :symbol])))
+        (is (= ["src/service/orders.ts#loadOrder"]
+               (mapv #(get-in % [:target :symbol]) (remove :extraction-error call-units))))
+        (is (= ["src/service/orders.ts#loadOrder"]
+               (mapv #(get-in % [:target :symbol]) (remove :extraction-error name-units))))
+        (is (= ["src/service/orders.ts" "src/service/orders.ts#loadOrder"]
+               (mapv #(get-in % [:target :symbol]) doc-units)))
+        (is (= ["@file Orders service." "Loads an order."]
+               (mapv :content doc-units)))))))

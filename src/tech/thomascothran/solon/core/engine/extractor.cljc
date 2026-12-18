@@ -19,12 +19,14 @@
             res (extract-fn req)
             files (if (map? res) (:files res) res)
             contexts (if (map? res) (or (:contexts res) {}) {})
+            code-facts (when (map? res) (:code res))
             clojure-facts (when (map? res) (:clojure res))
             all-files (when (map? res) (:all-files res))
             changed-lines (when (map? res) (:changed-lines res))
             extracted-ev (cond-> {:type :solon/facts-extracted
                                   :files files
                                   :contexts contexts}
+                           (some? code-facts)    (assoc :code code-facts)
                            (some? clojure-facts) (assoc :clojure clojure-facts)
                            (some? all-files)     (assoc :all-files all-files)
                            (some? changed-lines) (assoc :changed-lines changed-lines))]
