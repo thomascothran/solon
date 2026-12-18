@@ -51,3 +51,21 @@
     (is (true? (selector/ignored? ignores "logs/debug.log")))
     (is (false? (selector/ignored? ignores "keep.log")))
     (is (false? (selector/ignored? ignores "src/app/core.clj")))))
+
+(deftest ns-and-var-pattern-matching-test
+  (testing "Namespace glob matching supports exact, *, intra-segment *, and **"
+    (is (true? (selector/ns-matches-pattern? "foo.bar" "foo.bar")))
+    (is (false? (selector/ns-matches-pattern? "foo.bar.baz" "foo.bar")))
+    (is (true? (selector/ns-matches-pattern? "foo.bar.baz" "foo.bar.**")))
+    (is (true? (selector/ns-matches-pattern? "foo.bar" "foo.bar.**")))
+    (is (true? (selector/ns-matches-pattern? "app.infra.db" "app.infra.*")))
+    (is (false? (selector/ns-matches-pattern? "app.infra.db.pool" "app.infra.*"))))
+
+  (testing "Qualified var glob matching"
+    (is (true? (selector/var-matches-pattern? "foo.bar/baz" "foo.bar/baz")))
+    (is (false? (selector/var-matches-pattern? "foo.bar/qux" "foo.bar/baz")))
+    (is (true? (selector/var-matches-pattern? "foo.bar/baz" "foo.bar/*")))
+    (is (true? (selector/var-matches-pattern? "foo.bar.sub/baz!" "foo.bar.**/*!")))
+    (is (true? (selector/var-matches-pattern? "foo.bar.sub/baz" "foo.bar.**")))
+    (is (nil? (selector/var-matches-pattern? nil "foo.bar/baz")))
+    (is (nil? (selector/var-matches-pattern? "foo.bar/baz" "   ")))))

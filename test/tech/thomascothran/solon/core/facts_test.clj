@@ -27,7 +27,12 @@
     (let [caps (facts/required-capabilities
                 {:rules [{:id :r1 :scope :file :files ["src/**"] :capabilities #{:clojure/requires}}]})]
       (is (= #{:file/contents :clojure/requires} caps))
-      (is (true? (facts/clojure-capabilities? caps)))))
+      (is (true? (facts/clojure-capabilities? caps))))
+    (let [caps (facts/required-capabilities
+                {:rules [{:id :r1 :scope :fn :files ["src/a/b/**"] :calls ["foo.bar/baz"]}]})]
+      (is (= #{:file/contents :clojure/symbols :clojure/var-usages} caps))
+      (is (true? (facts/clojure-capabilities? caps)))
+      (is (false? (facts/graph-capabilities? caps)))))
 
   (testing "select-clojure-files only returns matched Clojure files"
     (let [rules [{:id :doc :scope :docstring :files ["src/**"]}
@@ -239,3 +244,131 @@
                 {:line 5 :col 3 :end-line 5 :end-col 17}
                 {:line 8 :col 1 :end-line 8 :end-col 26}]
                (mapv #(get-in % [:target :location]) units)))))))
+
+(deftest resolve-rule-units-with-calls-filter-test
+  (let [facts-map
+        {:files [{:path "src/a/b/core.clj" :content "(ns a.b.core) ..."}
+                 {:path "src/a/b/cross.cljc" :content "(ns a.b.cross) ..."}
+                 {:path "src/a/b/broken.clj" :content "(defn broken ["}
+                 {:path "src/other/outside.clj" :content "(ns other.outside) ..."}]
+         :contexts {}
+         :clojure
+         {:namespaces
+          [{:path "src/a/b/core.clj" :ns "a.b.core" :doc "Core ns."
+            :langs #{:clj}
+            :location {:line 1 :col 1 :end-line 2 :end-col 20}
+            :doc-location {:line 2 :col 3 :end-line 2 :end-col 13}}]
+          :definitions
+          [{:path "src/a/b/core.clj" :ns "a.b.core" :name "calls-baz"
+            :symbol "a.b.core/calls-baz" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc "Calls baz."
+            :source "(defn calls-baz \"Calls baz.\" [x] (fb/baz x))"
+            :langs #{:clj}
+            :location {:line 4 :col 1 :end-line 5 :end-col 30}
+            :doc-location {:line 4 :col 17 :end-line 4 :end-col 29}}
+           {:path "src/a/b/core.clj" :ns "a.b.core" :name "calls-qux"
+            :symbol "a.b.core/calls-qux" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc nil
+            :source "(defn calls-qux [x] (fb/qux! x))"
+            :langs #{:clj}
+            :location {:line 7 :col 1 :end-line 7 :end-col 33}
+            :doc-location nil}
+           {:path "src/a/b/core.clj" :ns "a.b.core" :name "priv-baz"
+            :symbol "a.b.core/priv-baz" :kind :defn- :private? true :callable? true
+            :arglists ["[x]"] :doc nil
+            :source "(defn- priv-baz [x] (fb/baz x))"
+            :langs #{:clj}
+            :location {:line 9 :col 1 :end-line 9 :end-col 32}
+            :doc-location nil}
+           {:path "src/a/b/core.clj" :ns "a.b.core" :name "pure-fn"
+            :symbol "a.b.core/pure-fn" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc "Pure."
+            :source "(defn pure-fn \"Pure.\" [x] (inc x))"
+            :langs #{:clj}
+            :location {:line 11 :col 1 :end-line 11 :end-col 35}
+            :doc-location {:line 11 :col 15 :end-line 11 :end-col 22}}
+           ;; Dual .cljc branches with the same symbol name; only :clj branch calls foo.bar/baz
+           {:path "src/a/b/cross.cljc" :ns "a.b.cross" :name "plat"
+            :symbol "a.b.cross/plat" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc nil
+            :source "(defn plat [x] (fb/baz x))"
+            :langs #{:clj}
+            :location {:line 3 :col 9 :end-line 3 :end-col 35}
+            :doc-location nil}
+           {:path "src/a/b/cross.cljc" :ns "a.b.cross" :name "plat"
+            :symbol "a.b.cross/plat" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc nil
+            :source "(defn plat [x] x)"
+            :langs #{:cljs}
+            :location {:line 4 :col 10 :end-line 4 :end-col 27}
+            :doc-location nil}
+           ;; Calling function outside src/a/b/**
+           {:path "src/other/outside.clj" :ns "other.outside" :name "outside-caller"
+            :symbol "other.outside/outside-caller" :kind :defn :private? false :callable? true
+            :arglists ["[x]"] :doc nil
+            :source "(defn outside-caller [x] (fb/baz x))"
+            :langs #{:clj}
+            :location {:line 3 :col 1 :end-line 3 :end-col 37}
+            :doc-location nil}]
+          :var-usages
+          [;; Top-level :refer usage (no :from-var) must not match any function
+           {:path "src/a/b/core.clj" :from-ns "a.b.core"
+            :to-ns "foo.bar" :to-var "baz" :langs #{:clj}
+            :location {:line 1 :col 30 :end-line 1 :end-col 33}}
+           {:path "src/a/b/core.clj" :from-ns "a.b.core" :from-var "calls-baz"
+            :to-ns "foo.bar" :to-var "baz" :langs #{:clj}
+            :location {:line 5 :col 10 :end-line 5 :end-col 20}}
+           {:path "src/a/b/core.clj" :from-ns "a.b.core" :from-var "calls-qux"
+            :to-ns "foo.bar" :to-var "qux!" :langs #{:clj}
+            :location {:line 7 :col 21 :end-line 7 :end-col 31}}
+           {:path "src/a/b/core.clj" :from-ns "a.b.core" :from-var "priv-baz"
+            :to-ns "foo.bar" :to-var "baz" :langs #{:clj}
+            :location {:line 9 :col 21 :end-line 9 :end-col 30}}
+           {:path "src/a/b/core.clj" :from-ns "a.b.core" :from-var "pure-fn"
+            :to-ns "clojure.core" :to-var "inc" :langs #{:clj}
+            :location {:line 11 :col 27 :end-line 11 :end-col 33}}
+           {:path "src/a/b/cross.cljc" :from-ns "a.b.cross" :from-var "plat"
+            :to-ns "foo.bar" :to-var "baz" :langs #{:clj}
+            :location {:line 3 :col 24 :end-line 3 :end-col 34}}
+           {:path "src/other/outside.clj" :from-ns "other.outside" :from-var "outside-caller"
+            :to-ns "foo.bar" :to-var "baz" :langs #{:clj}
+            :location {:line 3 :col 26 :end-line 3 :end-col 35}}]
+          :errors
+          [{:type :solon/parse-error :path "src/a/b/broken.clj"
+            :message "Unexpected EOF" :location {:line 1 :col 14}}]}}]
+    (testing ":fn with exact :calls selects public + private callers in matched files, disambiguates .cljc branches, and preserves parse-error units"
+      (let [units (facts/resolve-rule-units
+                   [{:id :baz-callers :scope :fn :files ["src/a/b/**"] :calls ["foo.bar/baz"]}]
+                   facts-map)]
+        (is (= [[:baz-callers "src/a/b/broken.clj"]
+                [:baz-callers "src/a/b/core.clj" "a.b.core/calls-baz"]
+                [:baz-callers "src/a/b/core.clj" "a.b.core/priv-baz"]
+                [:baz-callers "src/a/b/cross.cljc" "a.b.cross/plat"]]
+               (mapv :unit-id units)))
+        (is (= "(defn plat [x] (fb/baz x))" (:content (last units))))))
+
+    (testing ":public-fn with glob and multiple :calls uses OR semantics and excludes private callers"
+      (let [units (facts/resolve-rule-units
+                   [{:id :baz-or-bang :scope :public-fn :files ["src/a/b/core.clj"]
+                     :calls ["foo.bar/baz" "foo.bar/*!"]}]
+                   facts-map)]
+        (is (= ["a.b.core/calls-baz" "a.b.core/calls-qux"]
+               (mapv #(get-in % [:target :symbol]) units)))))
+
+    (testing ":docstring with :calls excludes ns docstrings and selects only matching public functions"
+      (let [units (facts/resolve-rule-units
+                   [{:id :doc-callers :scope :docstring :files ["src/a/b/core.clj"]
+                     :calls ["foo.bar/baz"]}]
+                   facts-map)]
+        (is (= ["a.b.core/calls-baz"]
+               (mapv #(get-in % [:target :symbol]) units)))
+        (is (= ["Calls baz."]
+               (mapv :content units)))))
+
+    (testing ":calls composes with :changed-lines hunk filtering"
+      (let [units (facts/resolve-rule-units
+                   [{:id :baz-diff :scope :fn :files ["src/a/b/core.clj"]
+                     :calls ["foo.bar/baz"]}]
+                   (assoc facts-map :changed-lines {"src/a/b/core.clj" [[9 9]]}))]
+        (is (= ["a.b.core/priv-baz"]
+               (mapv #(get-in % [:target :symbol]) units)))))))

@@ -119,6 +119,28 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 - **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
 - **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
 
+### Call-Filtered Function Selection (`:calls`)
+
+Semantic rules can restrict symbol evaluation to functions that directly call (or reference) one or more qualified vars using `:calls`:
+
+```clojure
+{:rules
+ [{:id :check-baz-callers
+   :files ["src/a/b/**"]
+   ;; :scope defaults to :fn when :calls is set (also supports :public-fn and :docstring)
+   :calls ["foo.bar/baz" "next.jdbc.**/*"]
+   :questions
+   {:handles-errors
+    {:type :noul
+     :ask "Does this function handle errors returned by foo.bar/baz?"
+     :warn [:< 0.70]
+     :fail [:< 0.40]}}}]}
+```
+
+- **Pattern syntax & OR semantics:** `:calls` accepts a non-empty vector of var patterns using the same glob semantics as `:forbid-var-usages` (exact `ns/var`, single-segment `*`, or namespace `**`). A function is selected iff it matches `:files` and `:scope` and directly references at least one matching var (including aliased calls, `:refer` calls, higher-order references, and `(def f (fn ...))`).
+- **Scope rules:** `:calls` defaults `:scope` to `:fn` and also supports `:public-fn` and `:docstring` (selecting only matching public functions' docstrings, excluding namespace docstrings). Combining `:calls` with `:scope :file`, deterministic `:check`, or `:graph` fails closed at config validation.
+- **No full-repo graph overhead:** `:calls` requests only `:clojure/symbols` and `:clojure/var-usages` on files matching `:files` (no `:clojure/graph` load).
+
 ### External Context Documents (`:contexts`)
 
 Decision models receive structured `:state` (`{:target {:path ... :scope ... :content ...}}`). When rules need authoritative background docs (such as domain guides or ADRs) without pasting them into `solon.edn`, declare reusable `:contexts` and opt in per rule via `:context`:

@@ -165,7 +165,43 @@ For the common case—running semantic decision-model questions against selected
 Solon distinguishes between **what is being reviewed** and **extra background context supplied alongside it**:
 
 - **Target `:scope` (Phase 1):** Selects the unit under review—defaulting to `:file`, with finer granularities such as `:public-fn`, `:fn`, and `:docstring`.
+- **Call-filtered selection (`:calls`):** Semantic rules may add `:calls ["foo.bar/baz" ...]` to select a function in matched `:files` iff it directly uses at least one matching qualified var pattern (OR semantics, reusing `core/selector/var-matches-pattern?`). When `:calls` is specified, `:scope` defaults to `:fn` (also allowing `:public-fn` and `:docstring`, excluding namespace docstrings), and only `:clojure/symbols` + `:clojure/var-usages` are extracted on matched files without triggering full-repo `:clojure/graph` loading.
 - **Extra context (future phase):** Allows a narrower target to be evaluated in light of additional surrounding code (for example, reviewing a `:public-fn` in light of its enclosing namespace, its `ns` requires, or a paired `schema.clj`). Extra context is intentionally kept separate from target `:scope` in the design so it can be layered on cleanly after the initial implementation phase without overloading `:scope`.
+
+```lsc
+lsc-alpha universal
+  title Call-filtered semantic rule selection
+  accDescr: Whenever a caller runs Solon with a rule declaring :calls, config validation defaults :scope to :fn and requires :clojure/symbols and :clojure/var-usages without full-repo graph loading, the fact resolver emits evaluation units only for functions in matched files that directly reference a matching var pattern, and non-matching functions never reach the decision model.
+
+  actor caller as "Caller (CLI / API)"
+  participant config as "Core Config"
+  participant extractor as "Clojure Extractor"
+  participant resolver as "Fact Resolver"
+  participant engine as "Pavlov Engine"
+  participant model as "Decision Model"
+
+  var resolver.fn_calls_target: bool
+  var engine.needs_model_call: bool
+
+  activation on caller ->> config: resolve_config(rule_with_calls)
+
+  config ->> engine: resolved_rule(scope_fn, cap_symbols_and_var_usages)
+  engine ->> extractor: extract_clojure_facts(matched_files)
+  extractor ->> engine: clojure_facts(definitions, var_usages)
+  engine ->> resolver: resolve_rule_units(rule, clojure_facts)
+
+  if resolver: fn_calls_target
+    resolver ->> engine: evaluation_unit(fn_target, fn_source)
+    if engine: needs_model_call
+      engine ->> model: evaluate(fn_target, questions)
+      model ->> engine: calibrated_answers
+    end
+  else
+    resolver ->> engine: skip_non_matching_fn
+  end
+
+  engine ->> caller: report(verdicts, exit_status)
+```
 
 ### Reusable Catalogs
 

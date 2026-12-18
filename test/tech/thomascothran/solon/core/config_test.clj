@@ -287,3 +287,58 @@
                  (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest rule-calls-selector-config-test
+  (testing "Valid :calls rules default :scope to :fn and allow :fn, :public-fn, and :docstring"
+    (let [resolved (config/resolve-config
+                    {:rules [{:id :default-scope
+                              :files ["src/a/b/**"]
+                              :calls ["foo.bar/baz"]
+                              :questions {:q {:type :noul :ask "Safe?" :fail [:< 0.5]}}}
+                             {:id :pub-scope
+                              :files ["src/a/b/**"]
+                              :scope :public-fn
+                              :calls '("foo.bar/baz" "foo.bar/qux*")
+                              :questions {:q {:type :noul :ask "Safe?" :fail [:< 0.5]}}}
+                             {:id :doc-scope
+                              :files ["src/a/b/**"]
+                              :scope :docstring
+                              :calls ["next.jdbc.**/*"]
+                              :questions {:q {:type :noul :ask "Documented?" :fail [:< 0.5]}}}]})
+          [r1 r2 r3] (:rules resolved)]
+      (is (= :fn (:scope r1)))
+      (is (= ["foo.bar/baz"] (:calls r1)))
+      (is (= :public-fn (:scope r2)))
+      (is (= ["foo.bar/baz" "foo.bar/qux*"] (:calls r2)))
+      (is (= :docstring (:scope r3)))
+      (is (= ["next.jdbc.**/*"] (:calls r3)))))
+
+  (testing "Invalid :calls combinations fail closed with :solon/invalid-config"
+    (doseq [bad-cfg [{:rules [{:id :r :files ["src/**"] :scope :file
+                               :calls ["foo.bar/baz"]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls []
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls "foo.bar/baz"
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls ["foo.bar/baz" "   "]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls ['foo.bar/baz]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls ["foo.bar/baz"]
+                               :check {:type :forbid-var-usages :forbid ["clojure.core/eval"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :calls ["foo.bar/baz"]
+                               :graph {:edges :call}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))

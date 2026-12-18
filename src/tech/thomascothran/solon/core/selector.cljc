@@ -1,6 +1,6 @@
 (ns tech.thomascothran.solon.core.selector
-  "Pure gitignore-style path selector and ignore matching.
-   Portable across Babashka, Clojure, and ClojureScript/Squint."
+  "Pure gitignore-style path selector, ignore matching, and namespace/var glob
+   pattern matching. Portable across Babashka, Clojure, and ClojureScript/Squint."
   (:require [clojure.string :as str]))
 
 (defn normalize-path
@@ -146,3 +146,78 @@
     (into []
           (filter #(matches-compiled? compiled %))
           paths)))
+
+;; ---------------------------------------------------------------------------
+;; Namespace and qualified var glob matching
+;; ---------------------------------------------------------------------------
+
+(defn- segment-glob->regex
+  "Convert a single-segment wildcard string (* and ?) into a compiled anchored regex."
+  [pat]
+  (let [n (count pat)]
+    (loop [i 0
+           sb "^"]
+      (if (>= i n)
+        (re-pattern (str sb "$"))
+        (let [ch (nth pat i)]
+          (case ch
+            \* (recur (inc i) (str sb ".*"))
+            \? (recur (inc i) (str sb "."))
+            (recur (inc i) (str sb (escape-regex-char ch)))))))))
+
+(defn- segment-matches?
+  [seg pat]
+  (cond
+    (= pat "*") true
+    (not (or (str/includes? pat "*") (str/includes? pat "?"))) (= seg pat)
+    :else (boolean (re-matches (segment-glob->regex pat) seg))))
+
+(defn- match-segments?
+  "Match vector of string segments against pattern segments where '**' matches
+   zero or more segments."
+  [segs pats]
+  (let [n (count segs)
+        m (count pats)]
+    (letfn [(step [i j]
+              (cond
+                (and (= i n) (= j m)) true
+                (= j m) false
+                (= "**" (nth pats j))
+                (or (step i (inc j))
+                    (and (< i n) (step (inc i) j)))
+                (= i n) false
+                (segment-matches? (nth segs i) (nth pats j))
+                (step (inc i) (inc j))
+                :else false))]
+      (step 0 0))))
+
+(defn ns-matches-pattern?
+  "Return true when namespace string NS-STR matches dot-delimited glob PATTERN.
+   Supports '*' (single segment / intra-segment wildcard) and '**' (zero or
+   more dot segments)."
+  [ns-str pattern]
+  (when (and (string? ns-str) (string? pattern)
+             (not (str/blank? ns-str)) (not (str/blank? pattern)))
+    (match-segments? (str/split ns-str #"\.")
+                     (str/split (str/trim pattern) #"\."))))
+
+(defn var-matches-pattern?
+  "Return true when qualified var string 'ns/name' matches PATTERN.
+   If PATTERN contains '/', matches ns via ns-matches-pattern? and var name
+   via segment glob; otherwise matches the namespace portion via ns-matches-pattern?."
+  [var-str pattern]
+  (when (and (string? var-str) (string? pattern)
+             (not (str/blank? var-str)) (not (str/blank? pattern)))
+    (let [trimmed (str/trim pattern)
+          slash-v (str/index-of var-str "/")
+          v-ns (if slash-v (subs var-str 0 slash-v) var-str)
+          v-name (when slash-v (subs var-str (inc slash-v)))
+          slash-p (str/index-of trimmed "/")]
+      (if slash-p
+        (let [p-ns (subs trimmed 0 slash-p)
+              p-name (subs trimmed (inc slash-p))]
+          (and (ns-matches-pattern? v-ns p-ns)
+               (some? v-name)
+               (or (= p-name "**")
+                   (segment-matches? v-name p-name))))
+        (ns-matches-pattern? v-ns trimmed)))))

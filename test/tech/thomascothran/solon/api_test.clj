@@ -717,3 +717,129 @@
       (finally
         (fs/delete-tree tmp)))))
 
+(deftest end-to-end-semantic-rule-calls-filter-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-calls-filter-"})]
+    (try
+      (let [write-f (fn [rel content]
+                      (let [p (fs/path tmp rel)]
+                        (fs/create-dirs (fs/parent p))
+                        (spit (str p) content)))]
+        (write-f "src/a/b/aliased.clj"
+                 (str "(ns a.b.aliased\n"
+                      "  \"Aliased callers.\"\n"
+                      "  (:require [foo.bar :as fb]))\n\n"
+                      "(defn direct-caller\n"
+                      "  \"Calls baz directly.\"\n"
+                      "  [x]\n"
+                      "  (fb/baz x))\n\n"
+                      "(defn higher-order-caller\n"
+                      "  [xs]\n"
+                      "  (map fb/baz xs))\n\n"
+                      "(def fn-val-caller\n"
+                      "  (fn [x] (fb/baz x)))\n\n"
+                      "(defn- private-caller\n"
+                      "  [x]\n"
+                      "  (fb/baz x))\n\n"
+                      "(defn pure-sibling\n"
+                      "  [x]\n"
+                      "  (inc x))\n"))
+        (write-f "src/a/b/referred.clj"
+                 (str "(ns a.b.referred\n"
+                      "  (:require [foo.bar :refer [baz]]))\n\n"
+                      "(defn refer-caller [x] (baz x))\n"
+                      "(defn unrelated [x] x)\n"))
+        (write-f "src/other/outside.clj"
+                 (str "(ns other.outside\n"
+                      "  (:require [foo.bar :as fb]))\n\n"
+                      "(defn outside-caller [x] (fb/baz x))\n"))
+
+        (testing "default scope (:fn) evaluates only functions in src/a/b/** calling foo.bar/baz"
+          (let [seen (atom [])
+                cfg {:rules [{:id :check-baz-callers
+                              :files ["src/a/b/**"]
+                              :calls ["foo.bar/baz"]
+                              :questions {:ok {:type :noul
+                                               :ask "Does this function handle baz errors?"
+                                               :fail [:< 0.50]}}}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses
+                                 (fn [{:keys [target]}]
+                                   (swap! seen conj (:symbol target))
+                                   {:ok {:noul (if (= "a.b.referred/refer-caller" (:symbol target))
+                                                 0.20
+                                                 0.95)}})})]
+            (is (= :fail (:verdict res)))
+            (is (= ["a.b.aliased/direct-caller"
+                    "a.b.aliased/fn-val-caller"
+                    "a.b.aliased/higher-order-caller"
+                    "a.b.aliased/private-caller"
+                    "a.b.referred/refer-caller"]
+                   (sort @seen)))
+            (is (= ["a.b.referred/refer-caller"]
+                   (mapv #(get-in % [:target :symbol])
+                         (get-in res [:policy-result :findings]))))))
+
+        (testing ":scope :public-fn excludes private callers"
+          (let [seen (atom [])
+                cfg {:rules [{:id :check-public-baz-callers
+                              :files ["src/a/b/aliased.clj"]
+                              :scope :public-fn
+                              :calls ["foo.bar/baz"]
+                              :questions {:ok {:type :noul
+                                               :ask "Safe?"
+                                               :fail [:< 0.50]}}}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses
+                                 (fn [{:keys [target]}]
+                                   (swap! seen conj (:symbol target))
+                                   {:ok {:noul 0.95}})})]
+            (is (= :pass (:verdict res)))
+            (is (= ["a.b.aliased/direct-caller"
+                    "a.b.aliased/fn-val-caller"
+                    "a.b.aliased/higher-order-caller"]
+                   (sort @seen)))))
+
+        (testing ":scope :docstring evaluates docstrings only for public callers (not ns)"
+          (let [seen (atom [])
+                cfg {:rules [{:id :doc-baz-callers
+                              :files ["src/a/b/aliased.clj"]
+                              :scope :docstring
+                              :calls ["foo.bar/baz"]
+                              :questions {:docs {:type :noul
+                                                 :ask "Mentions baz side effects?"
+                                                 :fail [:< 0.50]}}}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses
+                                 (fn [{:keys [target input]}]
+                                   (swap! seen conj [(:symbol target) (get-in input [:state :target :content])])
+                                   {:docs {:noul 0.90}})})]
+            (is (= :pass (:verdict res)))
+            (is (= [["a.b.aliased/direct-caller" "Calls baz directly."]
+                    ["a.b.aliased/fn-val-caller" ""]
+                    ["a.b.aliased/higher-order-caller" ""]]
+                   (sort-by first @seen)))))
+
+        (testing "parse errors in matched files still fail closed"
+          (write-f "src/a/b/broken.clj" "(ns a.b.broken)\n(defn bad [x\n")
+          (let [cfg {:rules [{:id :check-baz-callers
+                              :files ["src/a/b/**"]
+                              :calls ["foo.bar/baz"]
+                              :questions {:ok {:type :noul :ask "Safe?" :fail [:< 0.50]}}}]}
+                res (api/check! {:root (str tmp)
+                                 :config cfg
+                                 :provider :mock
+                                 :mock-responses {:default {:ok {:noul 0.95}}}})]
+            (is (= :fail (:verdict res)))
+            (is (= 1 (:exit-code res)))
+            (is (= 1 (get-in res [:policy-result :counts :errors])))
+            (is (some #(= :solon/parse-error (:type %))
+                      (get-in res [:policy-result :errors]))))))
+      (finally
+        (fs/delete-tree tmp)))))
+

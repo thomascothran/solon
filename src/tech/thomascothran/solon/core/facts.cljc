@@ -65,6 +65,9 @@
       (contains? symbol-scopes scope)
       (conj :clojure/symbols)
 
+      (seq (:calls rule))
+      (into #{:clojure/symbols :clojure/var-usages})
+
       (= :forbid-requires (:type check))
       (-> (conj :clojure/requires)
           (cond-> (or (seq (:forbid-files check)) (seq (:allow-files check)))
@@ -532,11 +535,94 @@
   (and (nil? (:check rule))
        (nil? (:graph rule))))
 
+(defn- definition-usage-key
+  [d]
+  (let [path (selector/normalize-path (:path d))
+        ns-str (or (:ns d)
+                   (when-let [s (:symbol d)]
+                     (when-let [idx (str/index-of s "/")]
+                       (subs s 0 idx))))
+        name-str (or (:name d)
+                     (when-let [s (:symbol d)]
+                       (if-let [idx (str/index-of s "/")]
+                         (subs s (inc idx))
+                         s)))]
+    [path ns-str name-str]))
+
+(defn- index-var-usages-by-def
+  "Index normalized :var-usages by [path from-ns from-var], keeping only usages
+   originating inside a named definition and targeting a qualified var."
+  [var-usages]
+  (reduce
+   (fn [acc u]
+     (let [path (when (:path u) (selector/normalize-path (:path u)))
+           from-ns (:from-ns u)
+           from-var (:from-var u)
+           to-ns (:to-ns u)
+           to-var (:to-var u)]
+       (if (and path from-ns from-var to-ns to-var)
+         (update acc [path from-ns from-var] (fnil conj []) u)
+         acc)))
+   {}
+   var-usages))
+
+(defn- location-contains?
+  "Return true when outer definition location D-LOC contains usage location U-LOC.
+   Falls back to true when full location bounds are absent (e.g. minimal fixtures)."
+  [d-loc u-loc]
+  (let [d-line (:line d-loc)
+        d-end-line (:end-line d-loc)
+        u-line (:line u-loc)]
+    (if (and (integer? d-line) (integer? d-end-line) (integer? u-line))
+      (let [d-col (:col d-loc)
+            d-end-col (:end-col d-loc)
+            u-col (:col u-loc)
+            after-start? (or (> u-line d-line)
+                             (and (= u-line d-line)
+                                  (or (not (integer? d-col))
+                                      (not (integer? u-col))
+                                      (>= u-col d-col))))
+            before-end? (or (< u-line d-end-line)
+                            (and (= u-line d-end-line)
+                                 (or (not (integer? d-end-col))
+                                     (not (integer? u-col))
+                                     (<= u-col d-end-col))))]
+        (and after-start? before-end?))
+      true)))
+
+(defn- usage-belongs-to-definition?
+  "Return true when var usage U belongs to definition D (accounting for .cljc
+   dialect overlap and source range containment when present)."
+  [d u]
+  (let [d-langs (:langs d)
+        u-langs (:langs u)
+        lang-ok? (if (and (seq d-langs) (seq u-langs))
+                   (boolean (some d-langs u-langs))
+                   true)]
+    (and lang-ok?
+         (location-contains? (:location d) (:location u)))))
+
+(defn- definition-matches-calls?
+  "Return true when CALL-PATTERNS is empty, or when definition D directly uses
+   at least one qualified var matching any pattern in CALL-PATTERNS."
+  [d call-patterns usages-by-def]
+  (if (empty? call-patterns)
+    true
+    (let [usages (get usages-by-def (definition-usage-key d))]
+      (boolean
+       (some (fn [u]
+               (when (usage-belongs-to-definition? d u)
+                 (let [qualified (str (:to-ns u) "/" (:to-var u))]
+                   (some #(selector/var-matches-pattern? qualified %) call-patterns))))
+             usages)))))
+
 (defn resolve-rule-units
   "Expand configured semantic RULES against normalized FACTS
    ({:files :contexts :clojure :changed-lines}) into an ordered vector of
    evaluation units {:unit-id :rule :target :content :context} (or fail-closed
    {:extraction-error ...} units when a matched Clojure file failed to parse).
+   When a rule specifies :calls, symbol scopes (:public-fn, :fn, :docstring) are
+   filtered to definitions that directly use a matching qualified var.
    When :changed-lines is present (Git hunk diff mode), symbol scopes
    (:public-fn, :fn, :docstring) are filtered to definitions overlapping a
    changed hunk."
@@ -546,6 +632,7 @@
         all-paths (vec (sort (keys files-by-path)))
         defs-by-path (group-by :path (:definitions clojure))
         ns-by-path (group-by :path (:namespaces clojure))
+        usages-by-def (index-var-usages-by-def (:var-usages clojure))
         errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
         changed-by-path (when (map? changed-lines)
                           (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
@@ -555,6 +642,7 @@
       (fn [rule]
         (let [scope (:scope rule)
               rule-id (:id rule)
+              call-patterns (:calls rule)
               matched-paths (selector/select-files (:files rule) all-paths)
               rule-context (when (seq matched-paths)
                              (config/resolve-rule-context rule resolved-contexts))]
@@ -578,6 +666,7 @@
                        defs (->> (get defs-by-path matched-path)
                                  (filter :callable?)
                                  (filter #(or (= scope :fn) (not (:private? %))))
+                                 (filter #(definition-matches-calls? % call-patterns usages-by-def))
                                  (filter #(location-overlaps-changed-lines? (:location %) hunks))
                                  vec)]
                    (for [[uid d] (build-symbol-unit-ids rule-id matched-path defs :symbol)]
@@ -599,15 +688,17 @@
                (if-let [err (get errors-by-path matched-path)]
                  [(make-parse-error-unit rule matched-path err)]
                  (let [hunks (when changed-by-path (get changed-by-path matched-path))
-                       ns-items (map (fn [n]
-                                       {:symbol (:ns n)
-                                        :kind :ns
-                                        :doc (:doc n)
-                                        :location (:location n)
-                                        :doc-location (:doc-location n)})
-                                     (get ns-by-path matched-path))
+                       ns-items (when-not (seq call-patterns)
+                                  (map (fn [n]
+                                         {:symbol (:ns n)
+                                          :kind :ns
+                                          :doc (:doc n)
+                                          :location (:location n)
+                                          :doc-location (:doc-location n)})
+                                       (get ns-by-path matched-path)))
                        fn-items (->> (get defs-by-path matched-path)
                                      (filter #(and (:callable? %) (not (:private? %))))
+                                     (filter #(definition-matches-calls? % call-patterns usages-by-def))
                                      (map (fn [d]
                                             {:symbol (:symbol d)
                                              :kind (:kind d)

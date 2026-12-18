@@ -5,6 +5,7 @@
             [clojure.string :as str]))
 
 (def valid-scopes #{:file :public-fn :fn :docstring})
+(def valid-calls-scopes #{:fn :public-fn :docstring})
 (def valid-question-types #{:noul :score :choice})
 (def valid-compare-ops #{:>= :> :<= :< := :!=})
 (def valid-logic-ops #{:and :or :not})
@@ -613,8 +614,8 @@
                               (not (contains? valid-severities severity))
                               (conj (str label " :severity must be one of " (pr-str valid-severities)))
 
-                              (or has-questions? (contains? rule :verdict) has-graph?)
-                              (conj (str label " deterministic :check rules cannot combine :questions, :verdict, or :graph"))
+                              (or has-questions? (contains? rule :verdict) has-graph? (contains? rule :calls))
+                              (conj (str label " deterministic :check rules cannot combine :questions, :verdict, :graph, or :calls"))
 
                               (and (contains? rule :message) (not (non-blank-string? (:message rule))))
                               (conj (str label " :message must be a non-blank string")))
@@ -630,11 +631,14 @@
              :errors all-errors})
 
           (:semantic :graph)
-          (let [graph-res (when has-graph?
+          (let [has-calls? (contains? rule :calls)
+                calls-val (:calls rule)
+                graph-res (when has-graph?
                             (validate-graph-spec (:graph rule) (:scope rule) label))
-                scope (if has-graph?
-                        (or (:scope graph-res) (:scope rule) :file)
-                        (or (:scope rule) :file))
+                scope (cond
+                        has-graph? (or (:scope graph-res) (:scope rule) :file)
+                        has-calls? (or (:scope rule) :fn)
+                        :else      (or (:scope rule) :file))
                 base-errors (cond-> []
                               (not (keyword? rule-id))
                               (conj (str label " requires a keyword :id"))
@@ -644,6 +648,18 @@
 
                               (not (contains? valid-scopes scope))
                               (conj (str label " :scope must be one of " (pr-str valid-scopes)))
+
+                              (and has-calls? has-graph?)
+                              (conj (str label " :calls cannot be combined with :graph"))
+
+                              (and has-calls? (not (non-empty-pattern-seq? calls-val)))
+                              (conj (str label " :calls must be a non-empty vector of var pattern strings"))
+
+                              (and has-calls?
+                                   (not has-graph?)
+                                   (contains? valid-scopes scope)
+                                   (not (contains? valid-calls-scopes scope)))
+                              (conj (str label " :calls requires :scope :fn, :public-fn, or :docstring"))
 
                               (or (not (map? (:questions rule)))
                                   (empty? (:questions rule)))
@@ -698,6 +714,7 @@
                                       :scope scope
                                       :files (vec (:files rule))
                                       :questions resolved-qs)
+                         has-calls?           (assoc :calls (vec calls-val))
                          has-graph?           (assoc :graph (:graph graph-res))
                          (some? resolved-ctx) (assoc :context resolved-ctx)
                          (nil? resolved-ctx)  (dissoc :context))
