@@ -7,7 +7,7 @@
 (def class-dir "target/classes")
 
 (defn- pom-template [version]
-  [[:description "Solon — Declarative decision-model rules and behavioral governance for codebases"]
+  [[:description "Solon — Codebase policy engine combining deterministic static checks and System 1 decision models"]
    [:url "https://github.com/thomascothran/solon"]
    [:licenses
     [:license

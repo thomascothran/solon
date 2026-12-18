@@ -1,6 +1,6 @@
 # Solon
 
-**Solon** lays down the law for your codebase. Declare rules like "no side effects in your business rules", and Solon will use System 1 models such as [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev) to judge whether the code is in violation of your rules.
+**Solon** is a codebase policy engine that lays down the law for your codebase. Declare rules like "no side effects in your business rules", and Solon combines deterministic static analysis with System 1 decision models such as [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev) to judge whether your code violates your rules.
 
 Examples of what you can do:
 

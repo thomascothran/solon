@@ -11,7 +11,7 @@
 (def usage-text
   (str/join
    "\n"
-   ["Solon — Bring order to codebases with declarative decision-model rules."
+   ["Solon — Codebase policy engine combining static checks and System 1 decision models."
     ""
     "Usage: bb solon [options]  (or: clj -M:solon [options])"
     ""

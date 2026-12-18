@@ -1,16 +1,16 @@
 # Solon Design Document
 
-This document captures Solon's evolving architectural and workflow design.
+This document captures the architectural and workflow design of **Solon**, a codebase policy engine combining deterministic static checks with System 1 decision models.
 
 ---
 
-## Order-Bringing Workflow
+## Policy Evaluation Workflow
 
-The chart below specifies the core runtime sequence for an order-bringing run:
+The chart below specifies the core runtime sequence for a policy evaluation run:
 
 ```lsc
 lsc-alpha universal
-  title Solon order-bringing pipeline
+  title Solon policy evaluation pipeline
   accDescr: Whenever a caller runs Solon on a target, the Pavlov engine gathers only the required code facts, runs deterministic checks, queries cached or live decision models for semantic rules when not in dry-run mode, routes structured findings through pure-code policy, and returns a report.
 
   actor caller as "Caller (CLI / CI / Agent / Lib)"
