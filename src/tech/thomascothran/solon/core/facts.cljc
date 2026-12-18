@@ -15,6 +15,7 @@
   (:require [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts.clojure :as facts-clj]
             [tech.thomascothran.solon.core.facts.common :as common]
+            [tech.thomascothran.solon.core.facts.java :as facts-java]
             [tech.thomascothran.solon.core.facts.typescript :as facts-ts]
             [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector]))
@@ -31,6 +32,9 @@
 
 (def js-ts-langs
   (:langs (lang/language-for-id :js-ts)))
+
+(def java-extensions
+  (:extensions (lang/language-for-id :java)))
 
 (def symbol-scopes
   #{:public-fn :fn :docstring})
@@ -50,6 +54,11 @@
   "Return true when PATH has a recognized JavaScript or TypeScript source extension."
   [path]
   (lang/lang-file? :js-ts path))
+
+(defn java-file?
+  "Return true when PATH has a recognized Java source extension."
+  [path]
+  (lang/lang-file? :java path))
 
 (defn supported-code-file?
   "Return true when PATH has a source extension supported by a Solon language extractor."
@@ -267,6 +276,17 @@
   [rules files]
   (select-files-for-lang :js-ts rules files))
 
+(defn java-target-paths
+  "Return the sorted vector of normalized Java file paths to analyze."
+  [rules files]
+  (target-paths-for-lang :java rules files))
+
+(defn select-java-files
+  "Filter FILES to normalized Java file maps matched by at least one rule in
+   RULES that requires code analysis capabilities."
+  [rules files]
+  (select-files-for-lang :java rules files))
+
 ;; ---------------------------------------------------------------------------
 ;; Source slicing & normalizer delegates (backwards compatibility)
 ;; ---------------------------------------------------------------------------
@@ -292,6 +312,12 @@
    Delegates to tech.thomascothran.solon.core.facts.typescript/normalize-ts-analysis."
   [opts]
   (facts-ts/normalize-ts-analysis opts))
+
+(defn normalize-java-analysis
+  "Normalize raw Java extractor output into the canonical code fact map.
+   Delegates to tech.thomascothran.solon.core.facts.java/normalize-java-analysis."
+  [opts]
+  (facts-java/normalize-java-analysis opts))
 
 (defn merge-code-facts
   "Merge multiple normalized language fact maps into a single deterministically

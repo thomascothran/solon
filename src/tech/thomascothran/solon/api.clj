@@ -339,12 +339,15 @@
    - :ts-runner      optional custom JS/TS extractor runner fn
    - :node-bin       optional Node executable path for JS/TS extraction (default \"node\")
    - :ts-module-path optional explicit path to the typescript npm package
+   - :java-runner    optional custom Java extractor runner fn
+   - :java-bin       optional Java executable path for Java extraction (default SOLON_JAVA_BIN or \"java\")
+   - :extractor-opts optional generic map of options forwarded to language extractors
    - :extractors     optional map of {lang-id extractor-fn} merged over default extractors
    - :kill-after     timeout ms (default 120000)"
   ([] (check! {}))
   ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
             budget-fn kill-after kondo-runner kondo-bin ts-runner node-bin ts-module-path
-            extractors plugins policy-fn policy-config]
+            java-runner java-bin extractor-opts extractors plugins policy-fn policy-config]
      :or {root "."
           format :terminal
           dry-run? false
@@ -410,11 +413,16 @@
                             :config-files (or (:snapshot-configs git-extracted)
                                               (:ts-configs git-extracted))
                             :extractors extractors
-                            :extractor-opts {:kondo-runner kondo-runner
-                                             :kondo-bin kondo-bin
-                                             :ts-runner ts-runner
-                                             :node-bin node-bin
-                                             :ts-module-path ts-module-path}})))
+                            :extractor-opts (merge extractor-opts
+                                                   (into {}
+                                                         (remove (comp nil? val))
+                                                         {:kondo-runner kondo-runner
+                                                          :kondo-bin kondo-bin
+                                                          :ts-runner ts-runner
+                                                          :node-bin node-bin
+                                                          :ts-module-path ts-module-path
+                                                          :java-runner java-runner
+                                                          :java-bin java-bin}))})))
            eff-git-scope (:git-scope git-extracted)
            eff-extract-fn (if extract-fn
                             extract-fn

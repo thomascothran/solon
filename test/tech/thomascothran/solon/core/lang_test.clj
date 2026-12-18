@@ -15,6 +15,10 @@
       (is (true? (lang/lang-file? :js-ts p)))
       (is (false? (lang/lang-file? :clojure p)))
       (is (true? (lang/supported-code-file? p))))
+    (is (= :java (:id (lang/language-for-path "src/main/java/com/acme/OrderService.java"))))
+    (is (true? (lang/lang-file? :java "src/main/java/com/acme/OrderService.java")))
+    (is (false? (lang/lang-file? :clojure "src/main/java/com/acme/OrderService.java")))
+    (is (true? (lang/supported-code-file? "src/main/java/com/acme/OrderService.java")))
     (is (nil? (lang/language-for-path "README.md")))
     (is (false? (lang/supported-code-file? "solon.edn"))))
 
@@ -37,7 +41,12 @@
     (is (= "#" (lang/symbol-separator :js-ts)))
     (is (= "#" (lang/symbol-separator #{:tsx})))
     (is (= "app.core/run" (lang/qualified-symbol "app.core" "run" :clojure)))
-    (is (= "src/db.ts#execute" (lang/qualified-symbol "src/db.ts" "execute" "src/db.ts"))))
+    (is (= "#" (lang/symbol-separator "src/main/java/com/acme/OrderService.java")))
+    (is (= "#" (lang/symbol-separator :java)))
+    (is (= "#" (lang/symbol-separator #{:java})))
+    (is (= "src/db.ts#execute" (lang/qualified-symbol "src/db.ts" "execute" "src/db.ts")))
+    (is (= "com.acme.OrderService#placeOrder"
+           (lang/qualified-symbol "com.acme.OrderService" "placeOrder" :java))))
 
   (testing "barrel-subpath? recognizes top-level JS/TS index facades only"
     (is (true? (lang/barrel-subpath? "index.ts")))
@@ -52,6 +61,7 @@
     (is (= 1 (lang/docstring-col-offset "src/a.clj")))
     (is (= 1 (lang/docstring-col-offset "src/a.cljc")))
     (is (= 0 (lang/docstring-col-offset "src/a.ts")))
+    (is (= 0 (lang/docstring-col-offset "src/main/java/com/acme/OrderService.java")))
     (is (= 0 (lang/docstring-col-offset "README.md"))))
 
   (testing "snapshot-config-files-for-paths and needs-snapshot-paths-for-paths?"
@@ -59,7 +69,9 @@
     (is (false? (lang/needs-snapshot-paths-for-paths? ["src/a.clj"])))
     (is (= ["tsconfig.json" "jsconfig.json"]
            (lang/snapshot-config-files-for-paths ["src/a.ts" "src/b.clj"])))
-    (is (true? (lang/needs-snapshot-paths-for-paths? ["src/a.ts"]))))
+    (is (true? (lang/needs-snapshot-paths-for-paths? ["src/a.ts"])))
+    (is (true? (lang/needs-snapshot-paths-for-paths? ["src/main/java/com/acme/OrderService.java"])))
+    (is (= [] (lang/snapshot-config-files-for-paths ["src/main/java/com/acme/OrderService.java"]))))
 
   (testing "extension-regex-alternation builds a regex matching every registered extension"
     (let [re (re-pattern (str "^.+\\.(?:" (lang/extension-regex-alternation) ")$"))]

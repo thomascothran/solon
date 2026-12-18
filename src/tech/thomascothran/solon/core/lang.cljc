@@ -41,7 +41,18 @@
                         "index.ts" "index.tsx" "index.mts" "index.cts"}
     :docstring-col-offset 0
     :needs-snapshot-paths? true
-    :snapshot-config-files ["tsconfig.json" "jsconfig.json"]}})
+    :snapshot-config-files ["tsconfig.json" "jsconfig.json"]}
+
+   :java
+   {:id :java
+    :extensions #{".java"}
+    :langs #{:java}
+    :default-lang-by-ext {".java" :java}
+    :symbol-sep "#"
+    :barrel-filenames #{}
+    :docstring-col-offset 0
+    :needs-snapshot-paths? true
+    :snapshot-config-files []}})
 
 (def ^:private regex-meta-chars
   #{\. \^ \$ \* \+ \? \( \) \[ \] \{ \} \\ \|})

@@ -26,6 +26,7 @@
                    [tech.thomascothran.solon.host.fs-test]
                    [tech.thomascothran.solon.host.git-test]
                    [tech.thomascothran.solon.extractor.clojure-test]
+                   [tech.thomascothran.solon.extractor.java-test]
                    [tech.thomascothran.solon.extractor.typescript-test]
                    [tech.thomascothran.solon.extractor.registry-test]
                    [tech.thomascothran.solon.api-test]
@@ -48,6 +49,7 @@
                                      'tech.thomascothran.solon.host.fs-test
                                      'tech.thomascothran.solon.host.git-test
                                      'tech.thomascothran.solon.extractor.clojure-test
+                                     'tech.thomascothran.solon.extractor.java-test
                                      'tech.thomascothran.solon.extractor.typescript-test
                                      'tech.thomascothran.solon.extractor.registry-test
                                      'tech.thomascothran.solon.api-test

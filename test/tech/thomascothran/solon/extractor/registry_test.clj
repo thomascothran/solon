@@ -50,12 +50,13 @@
         (is (= "/custom/node" (:node-bin @captured)))
         (is (= ["src/orders.ts"] (mapv :ns (:namespaces res))))))
 
-    (testing "mixed repos invoke both extractors deterministically and merge facts"
+    (testing "mixed Clojure + Java + JS/TS repos invoke all active extractors deterministically and merge facts"
       (let [order (atom [])
             res (registry/extract-code-facts
                  {:rules rules
                   :source-files [{:path "src/orders.ts" :content "export function run() {}"}
-                                 {:path "src/app/core.clj" :content "(ns app.core)"}]
+                                 {:path "src/app/core.clj" :content "(ns app.core)"}
+                                 {:path "src/main/java/com/acme/App.java" :content "package com.acme; public class App {}"}]
                   :root "."
                   :extractors {:clojure (fn [_]
                                           (swap! order conj :clojure)
@@ -64,6 +65,13 @@
                                            :definitions []
                                            :var-usages []
                                            :errors []})
+                               :java (fn [_]
+                                       (swap! order conj :java)
+                                       {:namespaces [{:path "src/main/java/com/acme/App.java" :ns "com.acme.App" :langs #{:java}}]
+                                        :requires []
+                                        :definitions []
+                                        :var-usages []
+                                        :errors []})
                                :js-ts (fn [_]
                                         (swap! order conj :js-ts)
                                         {:namespaces [{:path "src/orders.ts" :ns "src/orders.ts" :langs #{:ts}}]
@@ -71,8 +79,8 @@
                                          :definitions []
                                          :var-usages []
                                          :errors []})}})]
-        (is (= [:clojure :js-ts] @order))
-        (is (= ["app.core" "src/orders.ts"] (mapv :ns (:namespaces res))))))
+        (is (= [:clojure :java :js-ts] @order))
+        (is (= ["app.core" "com.acme.App" "src/orders.ts"] (mapv :ns (:namespaces res))))))
 
     (testing "returns empty code facts when no supported files match"
       (let [res (registry/extract-code-facts

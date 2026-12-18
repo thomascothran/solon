@@ -6,11 +6,13 @@
    are non-empty, merging their canonical code fact maps deterministically."
   (:require [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.extractor.clojure :as clj-extractor]
+            [tech.thomascothran.solon.extractor.java :as java-extractor]
             [tech.thomascothran.solon.extractor.typescript :as ts-extractor]))
 
 (def default-extractors
   "Default host extractor functions keyed by registered :lang-id."
   {:clojure clj-extractor/extract-clojure-facts
+   :java    java-extractor/extract-java-facts
    :js-ts   ts-extractor/extract-typescript-facts})
 
 (defn extract-code-facts
@@ -28,7 +30,8 @@
    - :config-files   optional map of {config-filename content} from the active snapshot
    - :extractors     optional map of {lang-id extractor-fn} merged over default-extractors
    - :extractor-opts optional map of host options forwarded to extractors
-                     (e.g. :kondo-runner, :kondo-bin, :ts-runner, :node-bin, :ts-module-path)"
+                     (e.g. :kondo-runner, :kondo-bin, :ts-runner, :node-bin, :ts-module-path,
+                     :java-runner, :java-bin)"
   [{:keys [rules source-files include-all? root snapshot-paths config-files
            extractors extractor-opts]}]
   (let [registry (merge default-extractors extractors)
