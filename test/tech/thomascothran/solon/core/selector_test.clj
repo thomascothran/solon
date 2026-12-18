@@ -68,4 +68,17 @@
     (is (true? (selector/var-matches-pattern? "foo.bar.sub/baz!" "foo.bar.**/*!")))
     (is (true? (selector/var-matches-pattern? "foo.bar.sub/baz" "foo.bar.**")))
     (is (nil? (selector/var-matches-pattern? nil "foo.bar/baz")))
-    (is (nil? (selector/var-matches-pattern? "foo.bar/baz" "   ")))))
+    (is (nil? (selector/var-matches-pattern? "foo.bar/baz" "   "))))
+
+  (testing "Symbol name glob matching supports bare names and qualified ns/name globs"
+    (is (true? (selector/symbol-matches-name-pattern? "app.domain.orders/make-bthreads" "make-bthreads")))
+    (is (true? (selector/symbol-matches-name-pattern? "app.domain.orders/make-bthreads" "**/make-bthreads")))
+    (is (true? (selector/symbol-matches-name-pattern? "app.domain.orders/make-bthreads" "app.domain.*/make-*")))
+    (is (false? (selector/symbol-matches-name-pattern? "app.infra.db/make-bthreads" "app.domain.*/make-*")))
+    (is (true? (selector/symbol-matches-name-pattern? "app.io/http-handler" "*-handler*")))
+    (is (true? (selector/symbol-matches-name-pattern? "app.io/http-handler-v2" "**/*-handler*")))
+    (is (false? (selector/symbol-matches-name-pattern? "app.io/helper" "*-handler*")))
+    (is (true? (selector/symbol-matches-name-pattern? "app.io/foo" "app.io/*")))
+    (is (true? (selector/symbol-matches-name-pattern? "make-bthreads" "make-bthreads")))
+    (is (nil? (selector/symbol-matches-name-pattern? nil "make-bthreads")))
+    (is (nil? (selector/symbol-matches-name-pattern? "app.io/foo" "   ")))))

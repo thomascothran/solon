@@ -342,3 +342,94 @@
                  (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest names-selector-validation-test
+  (testing ":names defaults :scope to :fn on semantic rules and supports :public-fn, :docstring, and :calls"
+    (let [cfg (config/resolve-config
+               {:rules [{:id :r-default
+                         :files ["src/**/*.clj"]
+                         :names ["**/make-bthreads"]
+                         :questions {:ok {:type :noul :ask "Ok?" :fail [:< 0.5]}}}
+                        {:id :r-public
+                         :files ["src/**/*.clj"]
+                         :scope :public-fn
+                         :names ["*-handler*"]
+                         :calls ["tech.thomascothran.pavlov.bthread/step"]
+                         :questions {:ok {:type :noul :ask "Ok?" :fail [:< 0.5]}}}
+                        {:id :r-doc
+                         :files ["src/**/*.clj"]
+                         :scope :docstring
+                         :names ["make-*"]
+                         :questions {:ok {:type :noul :ask "Ok?" :fail [:< 0.5]}}}]})]
+      (is (= [:fn :public-fn :docstring] (mapv :scope (:rules cfg))))
+      (is (= [["**/make-bthreads"] ["*-handler*"] ["make-*"]]
+             (mapv :names (:rules cfg))))))
+
+  (testing "Invalid :names combinations fail closed"
+    (doseq [bad-cfg [{:rules [{:id :r :files ["src/**"] :names []
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"] :names ['foo/bar]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"] :scope :file :names ["make-bthreads"]
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"] :names ["make-bthreads"]
+                               :graph {:edges :call}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:rules [{:id :r :files ["src/**"] :names ["make-bthreads"]
+                               :check {:type :forbid-var-usages :forbid ["clojure.core/eval"]}}]}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest forbid-patterns-validation-test
+  (testing ":forbid-patterns supports :file (default), :fn, :public-fn, :docstring, :names, :calls, and :allow"
+    (let [cfg (config/resolve-config
+               {:rules [{:id :no-todos
+                         :files ["src/**/*.clj" "docs/**/*.md"]
+                         :severity :warn
+                         :check {:type :forbid-patterns
+                                 :forbid ["(?i)\\bTODO\\b"]
+                                 :allow ["TODO\\(#\\d+\\)"]}}
+                        {:id :no-throw-in-handlers
+                         :files ["src/**/*.clj"]
+                         :names ["**/*-handler*"]
+                         :check {:type :forbid-patterns
+                                 :forbid ["\\(throw\\b"]}}
+                        {:id :no-doc-checklist
+                         :files ["src/**/*.clj"]
+                         :scope :docstring
+                         :check {:type :forbid-patterns
+                                 :forbid ["- \\[ \\]"]}}]})]
+      (is (= [:deterministic :deterministic :deterministic] (mapv :kind (:rules cfg))))
+      (is (= [:file :fn :docstring] (mapv :scope (:rules cfg))))
+      (is (= [:warn :fail :fail] (mapv :severity (:rules cfg))))
+      (is (= ["**/*-handler*"] (:names (second (:rules cfg)))))))
+
+  (testing "Invalid :forbid-patterns configs (including bad regex syntax) fail closed"
+    (doseq [bad-cfg [{:rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid []}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid ["[unclosed"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid ["ok"] :allow ["(unclosed"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid ["ok"] :extra true}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :scope :file
+                               :names ["make-bthreads"]
+                               :check {:type :forbid-patterns :forbid ["ok"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :scope :bogus
+                               :check {:type :forbid-patterns :forbid ["ok"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid ["ok"]}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}]]
+      (let [ex (try
+                 (config/resolve-config bad-cfg)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))

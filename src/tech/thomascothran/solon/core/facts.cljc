@@ -62,7 +62,8 @@
         check (:check rule)
         graph (:graph rule)]
     (cond-> #{:file/contents}
-      (contains? symbol-scopes scope)
+      (or (contains? symbol-scopes scope)
+          (seq (:names rule)))
       (conj :clojure/symbols)
 
       (seq (:calls rule))
@@ -616,129 +617,170 @@
                    (some #(selector/var-matches-pattern? qualified %) call-patterns))))
              usages)))))
 
+(defn- definition-matches-names?
+  "Return true when NAME-PATTERNS is empty, or when definition D's symbol
+   matches any pattern in NAME-PATTERNS."
+  [d name-patterns]
+  (if (empty? name-patterns)
+    true
+    (let [sym (or (:symbol d)
+                  (when (and (:ns d) (:name d))
+                    (str (:ns d) "/" (:name d)))
+                  (:name d))]
+      (boolean
+       (some #(selector/symbol-matches-name-pattern? sym %) name-patterns)))))
+
+(defn- resolve-single-rule-targets
+  [rule {:keys [files-by-path all-paths defs-by-path ns-by-path
+                usages-by-def errors-by-path changed-by-path
+                resolved-contexts include-doc-location?]}]
+  (let [scope (:scope rule)
+        rule-id (:id rule)
+        call-patterns (:calls rule)
+        name-patterns (:names rule)
+        fn-filtered? (or (seq call-patterns) (seq name-patterns))
+        matched-paths (selector/select-files (:files rule) all-paths)
+        rule-context (when (and (some? resolved-contexts) (seq matched-paths))
+                       (config/resolve-rule-context rule resolved-contexts))]
+    (case scope
+      :file
+      (for [matched-path matched-paths
+            :let [file-fact (get files-by-path matched-path)]]
+        (cond-> {:unit-id [rule-id matched-path]
+                 :rule rule
+                 :target {:path matched-path
+                          :scope :file}
+                 :content (:content file-fact)}
+          (some? rule-context) (assoc :context rule-context)))
+
+      (:public-fn :fn)
+      (mapcat
+       (fn [matched-path]
+         (if-let [err (get errors-by-path matched-path)]
+           [(make-parse-error-unit rule matched-path err)]
+           (let [hunks (when changed-by-path (get changed-by-path matched-path))
+                 defs (->> (get defs-by-path matched-path)
+                           (filter :callable?)
+                           (filter #(or (= scope :fn) (not (:private? %))))
+                           (filter #(definition-matches-names? % name-patterns))
+                           (filter #(definition-matches-calls? % call-patterns usages-by-def))
+                           (filter #(location-overlaps-changed-lines? (:location %) hunks))
+                           vec)]
+             (for [[uid d] (build-symbol-unit-ids rule-id matched-path defs :symbol)]
+               (cond-> {:unit-id uid
+                        :rule rule
+                        :target (cond-> {:path matched-path
+                                         :scope scope
+                                         :symbol (:symbol d)
+                                         :kind (:kind d)
+                                         :location (:location d)}
+                                  (seq (:arglists d)) (assoc :arglists (:arglists d)))
+                        :content (:source d)}
+                 (some? rule-context) (assoc :context rule-context))))))
+       (filter clojure-file? matched-paths))
+
+      :docstring
+      (mapcat
+       (fn [matched-path]
+         (if-let [err (get errors-by-path matched-path)]
+           [(make-parse-error-unit rule matched-path err)]
+           (let [hunks (when changed-by-path (get changed-by-path matched-path))
+                 ns-items (when-not fn-filtered?
+                            (map (fn [n]
+                                   {:symbol (:ns n)
+                                    :kind :ns
+                                    :doc (:doc n)
+                                    :location (:location n)
+                                    :doc-location (:doc-location n)})
+                                 (get ns-by-path matched-path)))
+                 fn-items (->> (get defs-by-path matched-path)
+                               (filter #(and (:callable? %) (not (:private? %))))
+                               (filter #(definition-matches-names? % name-patterns))
+                               (filter #(definition-matches-calls? % call-patterns usages-by-def))
+                               (map (fn [d]
+                                      {:symbol (:symbol d)
+                                       :kind (:kind d)
+                                       :arglists (:arglists d)
+                                       :doc (:doc d)
+                                       :location (:location d)
+                                       :doc-location (:doc-location d)})))
+                 items (->> (concat ns-items fn-items)
+                            (filter (fn [item]
+                                      (or (location-overlaps-changed-lines? (:location item) hunks)
+                                          (and (:doc-location item)
+                                               (location-overlaps-changed-lines? (:doc-location item) hunks)))))
+                            (sort-by (fn [item]
+                                       [(get-in item [:location :line] 0)
+                                        (get-in item [:location :col] 0)
+                                        (:symbol item)]))
+                            vec)]
+             (for [[uid item] (build-symbol-unit-ids rule-id matched-path items :symbol)
+                   :let [doc (:doc item)
+                         missing? (nil? doc)]]
+               (cond-> {:unit-id uid
+                        :rule rule
+                        :target (cond-> {:path matched-path
+                                         :scope :docstring
+                                         :symbol (:symbol item)
+                                         :kind (:kind item)
+                                         :missing-docstring? missing?
+                                         :location (or (:doc-location item) (:location item))}
+                                  (seq (:arglists item)) (assoc :arglists (:arglists item)))
+                        :content (or doc "")}
+                 (and include-doc-location? (some? (:doc-location item)))
+                 (assoc :doc-location (:doc-location item))
+                 (some? rule-context) (assoc :context rule-context))))))
+       (filter clojure-file? matched-paths))
+
+      ;; Unknown / unsupported scopes pass through to fail-closed bthreads.
+      (for [matched-path matched-paths
+            :let [file-fact (get files-by-path matched-path)]]
+        (cond-> {:unit-id [rule-id matched-path]
+                 :rule rule
+                 :target {:path matched-path
+                          :scope scope}
+                 :content (:content file-fact)}
+          (some? rule-context) (assoc :context rule-context))))))
+
+(defn resolve-rule-scoped-targets
+  "Resolve target units for a single RULE across :file, :public-fn, :fn, or
+   :docstring scopes against normalized FACTS ({:files :clojure :changed-lines}).
+   Used by scoped deterministic checks such as :forbid-patterns."
+  [rule {:keys [files clojure changed-lines]}]
+  (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
+        idx {:files-by-path files-by-path
+             :all-paths (vec (sort (keys files-by-path)))
+             :defs-by-path (group-by :path (:definitions clojure))
+             :ns-by-path (group-by :path (:namespaces clojure))
+             :usages-by-def (index-var-usages-by-def (:var-usages clojure))
+             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+             :changed-by-path (when (map? changed-lines)
+                                (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
+             :resolved-contexts nil
+             :include-doc-location? true}]
+    (vec (resolve-single-rule-targets rule idx))))
+
 (defn resolve-rule-units
   "Expand configured semantic RULES against normalized FACTS
    ({:files :contexts :clojure :changed-lines}) into an ordered vector of
    evaluation units {:unit-id :rule :target :content :context} (or fail-closed
    {:extraction-error ...} units when a matched Clojure file failed to parse).
-   When a rule specifies :calls, symbol scopes (:public-fn, :fn, :docstring) are
-   filtered to definitions that directly use a matching qualified var.
+   When a rule specifies :names and/or :calls, symbol scopes (:public-fn, :fn,
+   :docstring) are filtered to matching definitions.
    When :changed-lines is present (Git hunk diff mode), symbol scopes
    (:public-fn, :fn, :docstring) are filtered to definitions overlapping a
    changed hunk."
   [rules {:keys [files contexts clojure changed-lines]}]
-  (let [resolved-contexts (or contexts {})
-        files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
-        all-paths (vec (sort (keys files-by-path)))
-        defs-by-path (group-by :path (:definitions clojure))
-        ns-by-path (group-by :path (:namespaces clojure))
-        usages-by-def (index-var-usages-by-def (:var-usages clojure))
-        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
-        changed-by-path (when (map? changed-lines)
-                          (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
+  (let [files-by-path (into {} (map (fn [f] [(selector/normalize-path (:path f)) f]) files))
+        idx {:files-by-path files-by-path
+             :all-paths (vec (sort (keys files-by-path)))
+             :defs-by-path (group-by :path (:definitions clojure))
+             :ns-by-path (group-by :path (:namespaces clojure))
+             :usages-by-def (index-var-usages-by-def (:var-usages clojure))
+             :errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+             :changed-by-path (when (map? changed-lines)
+                                (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
+             :resolved-contexts (or contexts {})
+             :include-doc-location? false}
         semantic-rules (filter semantic-rule? rules)]
-    (vec
-     (mapcat
-      (fn [rule]
-        (let [scope (:scope rule)
-              rule-id (:id rule)
-              call-patterns (:calls rule)
-              matched-paths (selector/select-files (:files rule) all-paths)
-              rule-context (when (seq matched-paths)
-                             (config/resolve-rule-context rule resolved-contexts))]
-          (case scope
-            :file
-            (for [matched-path matched-paths
-                  :let [file-fact (get files-by-path matched-path)]]
-              (cond-> {:unit-id [rule-id matched-path]
-                       :rule rule
-                       :target {:path matched-path
-                                :scope :file}
-                       :content (:content file-fact)}
-                (some? rule-context) (assoc :context rule-context)))
-
-            (:public-fn :fn)
-            (mapcat
-             (fn [matched-path]
-               (if-let [err (get errors-by-path matched-path)]
-                 [(make-parse-error-unit rule matched-path err)]
-                 (let [hunks (when changed-by-path (get changed-by-path matched-path))
-                       defs (->> (get defs-by-path matched-path)
-                                 (filter :callable?)
-                                 (filter #(or (= scope :fn) (not (:private? %))))
-                                 (filter #(definition-matches-calls? % call-patterns usages-by-def))
-                                 (filter #(location-overlaps-changed-lines? (:location %) hunks))
-                                 vec)]
-                   (for [[uid d] (build-symbol-unit-ids rule-id matched-path defs :symbol)]
-                     (cond-> {:unit-id uid
-                              :rule rule
-                              :target (cond-> {:path matched-path
-                                               :scope scope
-                                               :symbol (:symbol d)
-                                               :kind (:kind d)
-                                               :location (:location d)}
-                                        (seq (:arglists d)) (assoc :arglists (:arglists d)))
-                              :content (:source d)}
-                       (some? rule-context) (assoc :context rule-context))))))
-             (filter clojure-file? matched-paths))
-
-            :docstring
-            (mapcat
-             (fn [matched-path]
-               (if-let [err (get errors-by-path matched-path)]
-                 [(make-parse-error-unit rule matched-path err)]
-                 (let [hunks (when changed-by-path (get changed-by-path matched-path))
-                       ns-items (when-not (seq call-patterns)
-                                  (map (fn [n]
-                                         {:symbol (:ns n)
-                                          :kind :ns
-                                          :doc (:doc n)
-                                          :location (:location n)
-                                          :doc-location (:doc-location n)})
-                                       (get ns-by-path matched-path)))
-                       fn-items (->> (get defs-by-path matched-path)
-                                     (filter #(and (:callable? %) (not (:private? %))))
-                                     (filter #(definition-matches-calls? % call-patterns usages-by-def))
-                                     (map (fn [d]
-                                            {:symbol (:symbol d)
-                                             :kind (:kind d)
-                                             :arglists (:arglists d)
-                                             :doc (:doc d)
-                                             :location (:location d)
-                                             :doc-location (:doc-location d)})))
-                       items (->> (concat ns-items fn-items)
-                                  (filter (fn [item]
-                                            (or (location-overlaps-changed-lines? (:location item) hunks)
-                                                (and (:doc-location item)
-                                                     (location-overlaps-changed-lines? (:doc-location item) hunks)))))
-                                  (sort-by (fn [item]
-                                             [(get-in item [:location :line] 0)
-                                              (get-in item [:location :col] 0)
-                                              (:symbol item)]))
-                                  vec)]
-                   (for [[uid item] (build-symbol-unit-ids rule-id matched-path items :symbol)
-                         :let [doc (:doc item)
-                               missing? (nil? doc)]]
-                     (cond-> {:unit-id uid
-                              :rule rule
-                              :target (cond-> {:path matched-path
-                                               :scope :docstring
-                                               :symbol (:symbol item)
-                                               :kind (:kind item)
-                                               :missing-docstring? missing?
-                                               :location (or (:doc-location item) (:location item))}
-                                        (seq (:arglists item)) (assoc :arglists (:arglists item)))
-                              :content (or doc "")}
-                       (some? rule-context) (assoc :context rule-context))))))
-             (filter clojure-file? matched-paths))
-
-            ;; Unknown / unsupported scopes pass through to fail-closed bthreads.
-            (for [matched-path matched-paths
-                  :let [file-fact (get files-by-path matched-path)]]
-              (cond-> {:unit-id [rule-id matched-path]
-                       :rule rule
-                       :target {:path matched-path
-                                :scope scope}
-                       :content (:content file-fact)}
-                (some? rule-context) (assoc :context rule-context))))))
-      semantic-rules))))
+    (vec (mapcat #(resolve-single-rule-targets % idx) semantic-rules))))

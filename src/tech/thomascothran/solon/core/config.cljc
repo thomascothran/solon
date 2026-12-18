@@ -6,11 +6,12 @@
 
 (def valid-scopes #{:file :public-fn :fn :docstring})
 (def valid-calls-scopes #{:fn :public-fn :docstring})
+(def valid-symbol-scopes #{:fn :public-fn :docstring})
 (def valid-question-types #{:noul :score :choice})
 (def valid-compare-ops #{:>= :> :<= :< := :!=})
 (def valid-logic-ops #{:and :or :not})
 (def valid-severities #{:warn :fail})
-(def valid-check-types #{:forbid-requires :module-encapsulation :forbid-var-usages})
+(def valid-check-types #{:forbid-requires :module-encapsulation :forbid-var-usages :forbid-patterns})
 (def valid-graph-edges #{:require :call})
 (def valid-graph-propagate #{:all :fail-only})
 
@@ -540,6 +541,41 @@
             {:check (cond-> {:type :forbid-var-usages
                              :forbid (vec (or (:forbid check) []))}
                       (seq (:allow check)) (assoc :allow (vec (:allow check))))
+             :errors errs})
+
+          :forbid-patterns
+          (let [unknown (remove #{:type :forbid :allow} (keys check))
+                forbid-ok? (non-empty-pattern-seq? (:forbid check))
+                allow-ok? (optional-pattern-seq? (:allow check))
+                regex-errs (fn [patterns field-name]
+                             (vec
+                              (keep (fn [pat]
+                                      (try
+                                        (let [_ (re-pattern pat)]
+                                          nil)
+                                        (catch #?(:clj Exception :cljs :default) e
+                                          (str label " :forbid-patterns " field-name " invalid regex "
+                                               (pr-str pat) ": "
+                                               #?(:clj (.getMessage e) :cljs (.-message e))))))
+                                    patterns)))
+                errs (cond-> []
+                       (seq unknown)
+                       (conj (str label " :check has unknown keys: " (pr-str (vec unknown))))
+
+                       (not forbid-ok?)
+                       (conj (str label " :forbid-patterns requires a non-empty :forbid vector of regex pattern strings"))
+
+                       forbid-ok?
+                       (into (regex-errs (:forbid check) ":forbid"))
+
+                       (not allow-ok?)
+                       (conj (str label " :allow must be a vector of non-blank regex pattern strings"))
+
+                       (and allow-ok? (seq (:allow check)))
+                       (into (regex-errs (:allow check) ":allow")))]
+            {:check (cond-> {:type :forbid-patterns
+                             :forbid (vec (or (:forbid check) []))}
+                      (seq (:allow check)) (assoc :allow (vec (:allow check))))
              :errors errs}))))))
 
 (defn- validate-graph-spec
@@ -599,7 +635,15 @@
                    :else :semantic)]
         (case kind
           :deterministic
-          (let [scope (or (:scope rule) :file)
+          (let [check-type (when (map? (:check rule)) (:type (:check rule)))
+                forbid-patterns? (= :forbid-patterns check-type)
+                has-calls? (contains? rule :calls)
+                calls-val (:calls rule)
+                has-names? (contains? rule :names)
+                names-val (:names rule)
+                scope (if (and forbid-patterns? (or has-calls? has-names?))
+                        (or (:scope rule) :fn)
+                        (or (:scope rule) :file))
                 severity (or (:severity rule) :fail)
                 base-errors (cond-> []
                               (not (keyword? rule-id))
@@ -608,36 +652,62 @@
                               (not (non-empty-pattern-seq? (:files rule)))
                               (conj (str label " requires a non-empty vector of file pattern strings in :files"))
 
-                              (not= scope :file)
+                              (and forbid-patterns? (not (contains? valid-scopes scope)))
+                              (conj (str label " :scope must be one of " (pr-str valid-scopes)))
+
+                              (and (not forbid-patterns?) (not= scope :file))
                               (conj (str label " deterministic rules only support :scope :file"))
 
                               (not (contains? valid-severities severity))
                               (conj (str label " :severity must be one of " (pr-str valid-severities)))
 
-                              (or has-questions? (contains? rule :verdict) has-graph? (contains? rule :calls))
-                              (conj (str label " deterministic :check rules cannot combine :questions, :verdict, :graph, or :calls"))
+                              (or has-questions? (contains? rule :verdict) has-graph?)
+                              (conj (str label " deterministic :check rules cannot combine :questions, :verdict, or :graph"))
+
+                              (and (not forbid-patterns?) (or has-calls? has-names?))
+                              (conj (str label " deterministic :check rules of type " check-type " cannot combine :calls or :names"))
+
+                              (and forbid-patterns? has-calls? (not (non-empty-pattern-seq? calls-val)))
+                              (conj (str label " :calls must be a non-empty vector of var pattern strings"))
+
+                              (and forbid-patterns? has-calls?
+                                   (contains? valid-scopes scope)
+                                   (not (contains? valid-symbol-scopes scope)))
+                              (conj (str label " :calls requires :scope :fn, :public-fn, or :docstring"))
+
+                              (and forbid-patterns? has-names? (not (non-empty-pattern-seq? names-val)))
+                              (conj (str label " :names must be a non-empty vector of symbol name pattern strings"))
+
+                              (and forbid-patterns? has-names?
+                                   (contains? valid-scopes scope)
+                                   (not (contains? valid-symbol-scopes scope)))
+                              (conj (str label " :names requires :scope :fn, :public-fn, or :docstring"))
 
                               (and (contains? rule :message) (not (non-blank-string? (:message rule))))
                               (conj (str label " :message must be a non-blank string")))
                 check-res (validate-deterministic-check (:check rule) label)
                 all-errors (into base-errors (:errors check-res))]
             {:rule (when (empty? all-errors)
-                     (assoc rule
-                            :kind :deterministic
-                            :scope :file
-                            :severity severity
-                            :files (vec (:files rule))
-                            :check (:check check-res)))
+                     (cond-> (assoc rule
+                                    :kind :deterministic
+                                    :scope scope
+                                    :severity severity
+                                    :files (vec (:files rule))
+                                    :check (:check check-res))
+                       has-calls? (assoc :calls (vec calls-val))
+                       has-names? (assoc :names (vec names-val))))
              :errors all-errors})
 
           (:semantic :graph)
           (let [has-calls? (contains? rule :calls)
                 calls-val (:calls rule)
+                has-names? (contains? rule :names)
+                names-val (:names rule)
                 graph-res (when has-graph?
                             (validate-graph-spec (:graph rule) (:scope rule) label))
                 scope (cond
                         has-graph? (or (:scope graph-res) (:scope rule) :file)
-                        has-calls? (or (:scope rule) :fn)
+                        (or has-calls? has-names?) (or (:scope rule) :fn)
                         :else      (or (:scope rule) :file))
                 base-errors (cond-> []
                               (not (keyword? rule-id))
@@ -658,8 +728,20 @@
                               (and has-calls?
                                    (not has-graph?)
                                    (contains? valid-scopes scope)
-                                   (not (contains? valid-calls-scopes scope)))
+                                   (not (contains? valid-symbol-scopes scope)))
                               (conj (str label " :calls requires :scope :fn, :public-fn, or :docstring"))
+
+                              (and has-names? has-graph?)
+                              (conj (str label " :names cannot be combined with :graph"))
+
+                              (and has-names? (not (non-empty-pattern-seq? names-val)))
+                              (conj (str label " :names must be a non-empty vector of symbol name pattern strings"))
+
+                              (and has-names?
+                                   (not has-graph?)
+                                   (contains? valid-scopes scope)
+                                   (not (contains? valid-symbol-scopes scope)))
+                              (conj (str label " :names requires :scope :fn, :public-fn, or :docstring"))
 
                               (or (not (map? (:questions rule)))
                                   (empty? (:questions rule)))
@@ -715,6 +797,7 @@
                                       :files (vec (:files rule))
                                       :questions resolved-qs)
                          has-calls?           (assoc :calls (vec calls-val))
+                         has-names?           (assoc :names (vec names-val))
                          has-graph?           (assoc :graph (:graph graph-res))
                          (some? resolved-ctx) (assoc :context resolved-ctx)
                          (nil? resolved-ctx)  (dissoc :context))

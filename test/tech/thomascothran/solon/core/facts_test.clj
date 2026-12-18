@@ -371,4 +371,51 @@
                      :calls ["foo.bar/baz"]}]
                    (assoc facts-map :changed-lines {"src/a/b/core.clj" [[9 9]]}))]
         (is (= ["a.b.core/priv-baz"]
-               (mapv #(get-in % [:target :symbol]) units)))))))
+               (mapv #(get-in % [:target :symbol]) units)))))
+
+    (testing ":names filters definitions by bare or qualified glob, composes with :calls, and excludes ns docstrings"
+      (let [fn-units (facts/resolve-rule-units
+                      [{:id :by-name :scope :fn :files ["src/a/b/core.clj"]
+                        :names ["*-baz"]}]
+                      facts-map)
+            pub-units (facts/resolve-rule-units
+                       [{:id :by-name-pub :scope :public-fn :files ["src/a/b/core.clj"]
+                         :names ["**/calls-*"]}]
+                       facts-map)
+            both-units (facts/resolve-rule-units
+                        [{:id :by-name-and-call :scope :fn :files ["src/a/b/core.clj"]
+                          :names ["calls-*"]
+                          :calls ["foo.bar/qux!"]}]
+                        facts-map)
+            doc-units (facts/resolve-rule-units
+                       [{:id :doc-by-name :scope :docstring :files ["src/a/b/core.clj"]
+                         :names ["calls-baz"]}]
+                       facts-map)]
+        (is (= ["a.b.core/calls-baz" "a.b.core/priv-baz"]
+               (mapv #(get-in % [:target :symbol]) fn-units)))
+        (is (= ["a.b.core/calls-baz" "a.b.core/calls-qux"]
+               (mapv #(get-in % [:target :symbol]) pub-units)))
+        (is (= ["a.b.core/calls-qux"]
+               (mapv #(get-in % [:target :symbol]) both-units)))
+        (is (= ["a.b.core/calls-baz"]
+               (mapv #(get-in % [:target :symbol]) doc-units)))
+        (is (= ["Calls baz."] (mapv :content doc-units))))))
+
+  (testing "Capabilities for :names and :forbid-patterns remain minimal"
+    (is (= #{:file/contents}
+           (facts/required-capabilities
+            {:rules [{:id :r1 :scope :file :files ["docs/**/*.md"]
+                      :check {:type :forbid-patterns :forbid ["TODO"]}}]})))
+    (is (= #{:file/contents :clojure/symbols}
+           (facts/required-capabilities
+            {:rules [{:id :r2 :scope :fn :files ["src/**/*.clj"] :names ["**/make-bthreads"]}]})))
+    (is (= #{:file/contents :clojure/symbols}
+           (facts/required-capabilities
+            {:rules [{:id :r3 :scope :docstring :files ["src/**/*.clj"]
+                      :check {:type :forbid-patterns :forbid ["TODO"]}}]})))
+    (is (= #{:file/contents :clojure/symbols :clojure/var-usages}
+           (facts/required-capabilities
+            {:rules [{:id :r4 :scope :fn :files ["src/**/*.clj"]
+                      :names ["*-handler*"]
+                      :calls ["next.jdbc/execute!"]
+                      :check {:type :forbid-patterns :forbid ["\\(throw\\b"]}}]})))))

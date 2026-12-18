@@ -130,7 +130,7 @@ Create a `solon.edn` file at your project root. A single configuration can combi
      :fail [:>= 0.80]}}
    :message "Domain namespaces may not transitively reach DB or network I/O."}
 
-  ;; 7-9. Pure deterministic rules (:check — zero decision-model calls, no API key required)
+  ;; 7-10. Pure deterministic rules (:check — zero decision-model calls, no API key required)
 
   ;; Module encapsulation: domain/<module>/** internals are private to <module>
   {:id :domain-encapsulation
@@ -153,7 +153,16 @@ Create a `solon.edn` file at your project root. A single configuration can combi
   {:id :no-eval
    :files ["src/**/*.clj"]
    :check {:type :forbid-var-usages
-           :forbid ["clojure.core/eval" "clojure.core/with-redefs"]}}]}
+           :forbid ["clojure.core/eval" "clojure.core/with-redefs"]}}
+
+  ;; Forbidden regex patterns across :file (any extension), :fn, :public-fn, or :docstring
+  ;; (also supports :names / :calls selectors when symbol-scoped)
+  {:id :no-throw-in-handlers
+   :files ["src/**/*.clj"]
+   :names ["**/*-handler*"]
+   :check {:type :forbid-patterns
+           :forbid ["\\(throw\\b"]}
+   :message "Handlers must return anomaly events instead of throwing."}]}
 ```
 
 See [examples/basic/solon.edn](examples/basic/solon.edn) for a minimal runnable example with mock responses.
@@ -173,11 +182,12 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 - **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
 - **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
 
-#### Call-Filtered Function Selection (`:calls`)
+#### Call- and Name-Filtered Function Selection (`:calls`, `:names`)
 
-- **Pattern syntax & OR semantics:** `:calls` accepts a non-empty vector of var patterns using the same glob semantics as `:forbid-var-usages` (exact `ns/var`, single-segment `*`, or namespace `**`). A function is selected iff it matches `:files` and `:scope` and directly references at least one matching var (including aliased calls, `:refer` calls, higher-order references, and `(def f (fn ...))`).
-- **Scope rules:** `:calls` defaults `:scope` to `:fn` and also supports `:public-fn` and `:docstring` (selecting only matching public functions' docstrings, excluding namespace docstrings). Combining `:calls` with `:scope :file`, deterministic `:check`, or `:graph` fails closed at config validation.
-- **No full-repo graph overhead:** `:calls` requests only `:clojure/symbols` and `:clojure/var-usages` on files matching `:files` (no `:clojure/graph` load).
+- **Call filter (`:calls`):** Accepts a non-empty vector of var patterns using the same glob semantics as `:forbid-var-usages` (exact `ns/var`, single-segment `*`, or namespace `**`). A function is selected iff it matches `:files` and `:scope` and directly references at least one matching var (including aliased calls, `:refer` calls, higher-order references, and `(def f (fn ...))`).
+- **Name filter (`:names`):** Accepts a non-empty vector of symbol name patterns: qualified `ns/name` globs (e.g. `"**/make-bthreads"`, `"app.io/*-handler*"`) or bare function-name globs (e.g. `"make-bthreads"`, `"*-handler*"`). Can be used alone (requesting only `:clojure/symbols`, zero `:var-usages` extraction) or combined with `:calls` (AND between `:names` and `:calls`, OR within each vector).
+- **Scope rules:** Both `:calls` and `:names` default `:scope` to `:fn` and also support `:public-fn` and `:docstring` (selecting only matching public functions' docstrings, excluding namespace docstrings). Both work on semantic rules and scoped `:forbid-patterns` deterministic rules; combining either with `:scope :file`, `:graph`, or file-only deterministic checks fails closed at config validation.
+- **No full-repo graph overhead:** Neither `:names` nor `:calls` triggers a `:clojure/graph` load.
 
 #### External Context Documents (`:contexts`)
 
@@ -187,7 +197,7 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 
 #### Deterministic & Hybrid Transitive Graph Rules (`:check`, `:graph`)
 
-- **Deterministic rules (`:check`):** Require no provider or API key and report exact `path:line:col (symbol)` violation sites.
+- **Deterministic rules (`:check`):** Require no provider or API key and report exact `path:line:col (symbol)` violation sites. `:forbid-patterns` runs regex checks (`:forbid` with optional line-level `:allow` overrides, validated at config load) across `:file` (any file extension, zero `clj-kondo` invocation), `:fn`, `:public-fn`, or `:docstring` scopes.
 - **Hybrid transitive graph rules (`:graph`):** Evaluate each distinct reachable leaf at most once (reusing cache + budget checks), suppress raw leaf classifications on non-root files, and emit concrete shortest-path dependency traces (e.g. `Trace: app.domain.orders -> app.service.billing -> app.infra.db`) on affected roots.
 
 ### Custom Pavlov Plugins & Policy Routers

@@ -221,3 +221,22 @@
                (or (= p-name "**")
                    (segment-matches? v-name p-name))))
         (ns-matches-pattern? v-ns trimmed)))))
+
+(defn symbol-matches-name-pattern?
+  "Return true when qualified symbol string 'ns/name' (or bare 'name') matches
+   PATTERN.
+   If PATTERN contains '/', matches ns via ns-matches-pattern? and var name via
+   segment glob (e.g. '**/make-bthreads', 'app.io/*-handler*').
+   If PATTERN has no '/', matches the var name directly via segment glob
+   (e.g. 'make-bthreads', '*-handler*')."
+  [sym-str pattern]
+  (when (and (string? sym-str) (string? pattern)
+             (not (str/blank? sym-str)) (not (str/blank? pattern)))
+    (let [trimmed (str/trim pattern)]
+      (if (str/includes? trimmed "/")
+        (var-matches-pattern? sym-str trimmed)
+        (let [slash-v (str/index-of sym-str "/")
+              v-name (if slash-v (subs sym-str (inc slash-v)) sym-str)]
+          (and (not (str/blank? v-name))
+               (or (= trimmed "**")
+                   (segment-matches? v-name trimmed))))))))

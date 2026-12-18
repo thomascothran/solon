@@ -299,3 +299,100 @@
                                              :changed-lines {"src/app/a.clj" :all}})]
         (is (= #{"app.a" "app.a/alpha" "app.a/beta"}
                (set (map #(get-in % [:target :symbol]) units))))))))
+
+(deftest forbid-patterns-deterministic-rule-test
+  (testing ":scope :file scans non-Clojure and Clojure files with exact line/col and :allow overrides"
+    (let [cfg (config/resolve-config
+               {:rules [{:id :no-todos
+                         :files ["docs/**/*.md" "src/**/*.clj"]
+                         :severity :warn
+                         :check {:type :forbid-patterns
+                                 :forbid ["(?i)\\bTODO\\b" ":next\\.jdbc/"]
+                                 :allow ["TODO\\(#\\d+\\)"]}
+                         :message "Remove unlinked TODOs and JDBC events."}]})
+          files [{:path "docs/domain.md"
+                  :content "# Domain\n\n- TODO(#42): tracked\n- TODO: unlinked item\n"}
+                 {:path "src/app/domain.clj"
+                  :content "(ns app.domain)\n(def ev {:type :next.jdbc/execute!})\n"}
+                 {:path "docs/clean.md"
+                  :content "# Clean\nAll good.\n"}]
+          units (rules/resolve-deterministic-units (:rules cfg) {:files files})
+          findings (vec (mapcat :findings units))]
+      (is (= 3 (count units)))
+      (is (every? :deterministic? units))
+      (is (= 2 (count findings)))
+      (let [[f1 f2] findings]
+        (is (= "docs/domain.md" (get-in f1 [:target :path])))
+        (is (= :file (get-in f1 [:target :scope])))
+        (is (= {:line 4 :col 3 :end-line 4 :end-col 7} (get-in f1 [:target :location])))
+        (is (= :warn (:severity f1)))
+        (is (= :forbid-patterns (:check-type f1)))
+        (is (= {:pattern "(?i)\\bTODO\\b" :match "TODO"} (:evidence f1)))
+
+        (is (= "src/app/domain.clj" (get-in f2 [:target :path])))
+        (is (= {:line 2 :col 16 :end-line 2 :end-col 27} (get-in f2 [:target :location])))
+        (is (= {:pattern ":next\\.jdbc/" :match ":next.jdbc/"} (:evidence f2))))))
+
+  (testing ":fn + :names scopes regex matching to matching functions with file-relative line/col"
+    (let [cfg (config/resolve-config
+               {:rules [{:id :no-throw-in-handlers
+                         :files ["src/**/*.clj"]
+                         :names ["**/*-handler*"]
+                         :check {:type :forbid-patterns
+                                 :forbid ["\\(throw\\b"]}
+                         :message "Handlers must return anomalies instead of throwing."}]})
+          src-content (str "(ns app.io)\n"
+                           "(defn helper [x]\n"
+                           "  (throw (ex-info \"ok in helper\" {})))\n"
+                           "(defn http-handler [req]\n"
+                           "  (when-not req\n"
+                           "    (throw (ex-info \"bad\" {}))))\n")
+          clj-facts {:namespaces [{:path "src/app/io.clj" :ns "app.io"
+                                   :location {:line 1 :col 1 :end-line 1 :end-col 12}}]
+                     :definitions [{:path "src/app/io.clj" :ns "app.io" :name "helper" :symbol "app.io/helper"
+                                    :kind :defn :callable? true :private? false
+                                    :source "(defn helper [x]\n  (throw (ex-info \"ok in helper\" {})))"
+                                    :location {:line 2 :col 1 :end-line 3 :end-col 41}}
+                                   {:path "src/app/io.clj" :ns "app.io" :name "http-handler" :symbol "app.io/http-handler"
+                                    :kind :defn :callable? true :private? false
+                                    :source "(defn http-handler [req]\n  (when-not req\n    (throw (ex-info \"bad\" {}))))"
+                                    :location {:line 4 :col 1 :end-line 6 :end-col 33}}]
+                     :requires [] :var-usages [] :errors []}
+          units (rules/resolve-deterministic-units (:rules cfg)
+                                                   {:files [{:path "src/app/io.clj" :content src-content}]
+                                                    :clojure clj-facts})
+          findings (vec (mapcat :findings units))]
+      (is (= 1 (count units)))
+      (is (= 1 (count findings)))
+      (let [f (first findings)]
+        (is (= "app.io/http-handler" (get-in f [:target :symbol])))
+        (is (= :fn (get-in f [:target :scope])))
+        (is (= {:line 6 :col 5 :end-line 6 :end-col 11} (get-in f [:target :location])))
+        (is (= "(throw" (get-in f [:evidence :match]))))))
+
+  (testing ":scope :docstring scans only docstrings, respects :doc-location, and skips missing docstrings"
+    (let [cfg (config/resolve-config
+               {:rules [{:id :no-doc-todos
+                         :files ["src/**/*.clj"]
+                         :scope :docstring
+                         :check {:type :forbid-patterns
+                                 :forbid ["(?i)\\bTODO\\b" "^$"]}}]})
+          clj-facts {:namespaces [{:path "src/app/core.clj" :ns "app.core"
+                                   :doc "Core namespace.\nTODO: remove checklist"
+                                   :location {:line 1 :col 1 :end-line 3 :end-col 25}
+                                   :doc-location {:line 2 :col 3 :end-line 3 :end-col 24}}]
+                     :definitions [{:path "src/app/core.clj" :ns "app.core" :name "undocumented" :symbol "app.core/undocumented"
+                                    :kind :defn :callable? true :private? false :doc nil
+                                    :source "(defn undocumented [] :TODO)"
+                                    :location {:line 5 :col 1 :end-line 5 :end-col 29}}]
+                     :requires [] :var-usages [] :errors []}
+          units (rules/resolve-deterministic-units (:rules cfg)
+                                                   {:files [{:path "src/app/core.clj" :content "..."}]
+                                                    :clojure clj-facts})
+          findings (vec (mapcat :findings units))]
+      (is (= 2 (count units)))
+      (is (= 1 (count findings)))
+      (let [f (first findings)]
+        (is (= "app.core" (get-in f [:target :symbol])))
+        (is (= :docstring (get-in f [:target :scope])))
+        (is (= {:line 3 :col 1 :end-line 3 :end-col 5} (get-in f [:target :location])))))))

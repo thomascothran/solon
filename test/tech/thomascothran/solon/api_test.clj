@@ -843,3 +843,99 @@
       (finally
         (fs/delete-tree tmp)))))
 
+(deftest check-forbid-patterns-and-names-e2e-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-forbid-patterns-e2e-"})
+        write-f (fn [rel content]
+                  (let [p (fs/path tmp rel)]
+                    (fs/create-dirs (fs/parent p))
+                    (spit (str p) content)))]
+    (try
+      (write-f "docs/domains.md"
+               (str "# Loyalty Domain\n\n"
+                    "- Members enrol in a programme.\n"
+                    "- Open Loyalty compat keeps programme.\n"))
+      (write-f "src/app/io.clj"
+               (str "(ns app.io\n"
+                    "  \"IO handlers.\n"
+                    "  TODO: finish docs\")\n\n"
+                    "(defn helper [x]\n"
+                    "  ;; TODO: fine in body for docstring rule\n"
+                    "  (throw (ex-info \"helper\" {:x x})))\n\n"
+                    "(defn slack-handler [event]\n"
+                    "  (when-not event\n"
+                    "    (throw (ex-info \"missing\" {}))))\n\n"
+                    "(defn make-bthreads [cfg]\n"
+                    "  {:cfg cfg})\n"))
+
+      (testing "Pure :file :forbid-patterns requires zero API key and never invokes clj-kondo"
+        (let [cfg {:rules [{:id :american-spelling
+                            :files ["docs/**/*.md"]
+                            :check {:type :forbid-patterns
+                                    :forbid ["(?i)\\benrol\\b" "(?i)\\bprogramme\\b"]
+                                    :allow ["Open Loyalty"]}
+                            :message "Use American spelling (enroll, program)."}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :kondo-runner (fn [_]
+                                               (throw (ex-info "clj-kondo should not run!" {})))})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= 2 (get-in res [:policy-result :counts :fail])))
+          (is (= [{:line 3 :col 11 :match "enrol"}
+                  {:line 3 :col 22 :match "programme"}]
+                 (mapv (fn [f]
+                         {:line (get-in f [:target :location :line])
+                          :col (get-in f [:target :location :col])
+                          :match (get-in f [:evidence :match])})
+                       (get-in res [:policy-result :findings]))))))
+
+      (testing "Scoped :forbid-patterns with :names and :docstring works end-to-end via real clj-kondo with zero API key"
+        (let [cfg {:rules [{:id :no-throw-in-handlers
+                            :files ["src/**/*.clj"]
+                            :names ["**/*-handler*"]
+                            :check {:type :forbid-patterns
+                                    :forbid ["\\(throw\\b"]}
+                            :message "Handlers must not throw."}
+                           {:id :no-docstring-todos
+                            :files ["src/**/*.clj"]
+                            :scope :docstring
+                            :check {:type :forbid-patterns
+                                    :forbid ["(?i)\\bTODO\\b"]}
+                            :message "No TODOs in docstrings."}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= 2 (get-in res [:policy-result :counts :fail])))
+          (let [by-rule (into {} (map (juxt :rule-id identity))
+                              (get-in res [:policy-result :findings]))]
+            (is (= "app.io/slack-handler"
+                   (get-in by-rule [:no-throw-in-handlers :target :symbol])))
+            (is (= {:line 11 :col 5 :end-line 11 :end-col 11}
+                   (get-in by-rule [:no-throw-in-handlers :target :location])))
+            (is (= "app.io"
+                   (get-in by-rule [:no-docstring-todos :target :symbol])))
+            (is (= 3 (get-in by-rule [:no-docstring-todos :target :location :line]))))
+          (is (str/includes? (:report res) "src/app/io.clj:11:5 (app.io/slack-handler)"))
+          (is (str/includes? (:report res) ":no-throw-in-handlers / :forbid-patterns"))))
+
+      (testing "Semantic rule with :names evaluates only matching functions"
+        (let [seen (atom [])
+              cfg {:rules [{:id :clean-make-bthreads
+                            :files ["src/**/*.clj"]
+                            :names ["**/make-bthreads"]
+                            :questions {:clean {:type :noul
+                                                :ask "Does make-bthreads avoid rewriting commands?"
+                                                :fail [:< 0.50]}}}]}
+              res (api/check! {:root (str tmp)
+                               :config cfg
+                               :provider :mock
+                               :mock-responses
+                               (fn [{:keys [target]}]
+                                 (swap! seen conj (:symbol target))
+                                 {:clean {:noul 0.95}})})]
+          (is (= :pass (:verdict res)))
+          (is (= ["app.io/make-bthreads"] @seen))))
+      (finally
+        (fs/delete-tree tmp)))))
+

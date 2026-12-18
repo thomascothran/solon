@@ -1,7 +1,7 @@
 (ns tech.thomascothran.solon.core.rules
   "Pure, portable evaluation of deterministic architecture rules
-   (:forbid-requires, :module-encapsulation, :forbid-var-usages) and hybrid
-   transitive graph rule planning + deterministic reachability propagation."
+   (:forbid-requires, :module-encapsulation, :forbid-var-usages, :forbid-patterns)
+   and hybrid transitive graph rule planning + deterministic reachability propagation."
   (:require [clojure.string :as str]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts :as facts]
@@ -245,68 +245,236 @@
                                           (or caller-sym path) " calls " target-var "."))})))))
          vec)))
 
-(defn evaluate-deterministic-rule
-  "Evaluate a single deterministic rule purely against normalized FACTS
-   ({:files :all-files :clojure}). Returns evaluation unit specs ready to be
-   emitted by deterministic unit bthreads (zero decision-model calls)."
-  [rule {:keys [files all-files clojure]}]
+(defn- line-starts-of
+  "Return a vector of 0-based character indices where each line begins in S."
+  [s]
+  (let [n (count s)]
+    (loop [i 0
+           acc (transient [0])]
+      (if (>= i n)
+        (persistent! acc)
+        (if (= \newline (nth s i))
+          (recur (inc i) (conj! acc (inc i)))
+          (recur (inc i) acc))))))
+
+(defn- index->line-idx
+  [line-starts idx]
+  (loop [lo 0
+         hi (dec (count line-starts))]
+    (if (= lo hi)
+      lo
+      (let [mid (quot (+ lo hi 1) 2)]
+        (if (<= (nth line-starts mid) idx)
+          (recur mid hi)
+          (recur lo (dec mid)))))))
+
+(defn- enclosing-lines-slice
+  [s line-starts start end]
+  (let [n (count s)
+        start-li (index->line-idx line-starts start)
+        end-char-idx (if (> end start) (dec end) start)
+        end-li (index->line-idx line-starts (min end-char-idx (max 0 (dec n))))
+        slice-start (nth line-starts start-li)
+        raw-slice-end (if (< (inc end-li) (count line-starts))
+                        (dec (nth line-starts (inc end-li)))
+                        n)
+        slice-end (if (and (> raw-slice-end slice-start)
+                           (= \return (nth s (dec raw-slice-end))))
+                    (dec raw-slice-end)
+                    raw-slice-end)]
+    (subs s slice-start slice-end)))
+
+(defn- find-regex-matches
+  [re s]
+  #?(:clj
+     (let [m (re-matcher re s)]
+       (loop [acc (transient [])]
+         (if (.find m)
+           (recur (conj! acc {:start (.start m)
+                              :end (.end m)
+                              :match (.group m)}))
+           (persistent! acc))))
+     :cljs
+     (let [flags (let [f (.-flags re)]
+                   (if (str/includes? f "g") f (str f "g")))
+           gre (js/RegExp. (.-source re) flags)]
+       (loop [acc (transient [])]
+         (if-let [m (.exec gre s)]
+           (let [start (.-index m)
+                 matched (aget m 0)
+                 end (+ start (count matched))]
+             (when (= start end)
+               (set! (.-lastIndex gre) (inc end)))
+             (if (> (.-lastIndex gre) (count s))
+               (persistent! (conj! acc {:start start :end end :match matched}))
+               (recur (conj! acc {:start start :end end :match matched}))))
+           (persistent! acc))))))
+
+(defn- compute-match-location
+  [base-loc docstring-literal? line-starts start end]
+  (let [base-line (or (:line base-loc) 1)
+        base-col (or (:col base-loc) 1)
+        first-line-col-offset (if docstring-literal? (inc base-col) base-col)
+        start-li (index->line-idx line-starts start)
+        start-ls (nth line-starts start-li)
+        abs-line (+ base-line start-li)
+        abs-col (if (zero? start-li)
+                  (+ first-line-col-offset (- start start-ls))
+                  (+ 1 (- start start-ls)))]
+    (if (= start end)
+      {:line abs-line :col abs-col :end-line abs-line :end-col abs-col}
+      (let [end-li (index->line-idx line-starts (dec end))
+            end-ls (nth line-starts end-li)
+            abs-end-line (+ base-line end-li)
+            abs-end-col (if (zero? end-li)
+                          (+ first-line-col-offset (- end end-ls))
+                          (+ 1 (- end end-ls)))]
+        {:line abs-line
+         :col abs-col
+         :end-line abs-end-line
+         :end-col abs-end-col}))))
+
+(defn- truncate-match
+  [s max-len]
+  (if (> (count s) max-len)
+    (str (subs s 0 (- max-len 3)) "...")
+    s))
+
+(defn- evaluate-forbid-patterns-units
+  [rule facts]
   (let [rule-id (:id rule)
         check (:check rule)
-        affected-paths (->> files (map (comp selector/normalize-path :path)) distinct sort vec)
-        full-paths (if (seq all-files)
-                     (->> all-files (map (comp selector/normalize-path :path)) distinct sort vec)
-                     affected-paths)
-        matched-affected (vec (filter facts/clojure-file?
-                                      (selector/select-files (:files rule) affected-paths)))
-        ns->paths (build-ns->paths clojure)
-        ;; For :module-encapsulation in Git diff mode, also inspect callers in full-paths
-        ;; that require a namespace defined in an affected file (catches moving a file private).
-        extra-encap-callers
-        (when (and (= :module-encapsulation (:type check))
-                   (seq all-files)
-                   (not= affected-paths full-paths))
-          (let [affected-set (set affected-paths)
-                affected-ns (set (keep (fn [{:keys [path ns]}]
-                                         (when (contains? affected-set path) ns))
-                                       (:namespaces clojure)))
-                matched-all-set (set (filter facts/clojure-file?
-                                             (selector/select-files (:files rule) full-paths)))]
-            (->> (:requires clojure)
-                 (keep (fn [{:keys [path to]}]
-                         (when (and (contains? affected-ns to)
-                                    (contains? matched-all-set path))
-                           path)))
-                 distinct)))
-        target-paths (vec (sort (distinct (concat matched-affected extra-encap-callers))))
-        errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
-        valid-paths (vec (remove #(contains? errors-by-path %) target-paths))
-        findings (case (:type check)
-                   :forbid-requires
-                   (evaluate-forbid-requires rule clojure valid-paths ns->paths)
-
-                   :module-encapsulation
-                   (evaluate-module-encapsulation rule clojure valid-paths ns->paths)
-
-                   :forbid-var-usages
-                   (evaluate-forbid-var-usages rule clojure valid-paths)
-
-                   [])
-        findings-by-path (group-by #(get-in % [:target :path]) findings)]
-    (vec
-     (for [p target-paths]
-       (if-let [err (get errors-by-path p)]
-         (let [target (cond-> {:path p :scope :file}
-                        (:location err) (assoc :location (:location err)))]
-           {:unit-id [rule-id p]
+        severity (or (:severity rule) :fail)
+        compiled-forbid (mapv (fn [p] {:raw p :re (re-pattern p)}) (:forbid check))
+        compiled-allow (mapv re-pattern (:allow check))
+        units (facts/resolve-rule-scoped-targets rule facts)]
+    (mapv
+     (fn [u]
+       (if (:extraction-error u)
+         (-> u
+             (dissoc :doc-location)
+             (assoc :deterministic? true))
+         (let [target (:target u)
+               content (:content u)
+               scope (:scope target)
+               doc-loc (:doc-location u)
+               skip-match? (or (not (string? content))
+                               (true? (:missing-docstring? target)))
+               findings
+               (if skip-match?
+                 []
+                 (let [line-starts (line-starts-of content)
+                       use-offset? (or (= scope :file)
+                                       (contains? #{:fn :public-fn} scope)
+                                       (some? doc-loc))
+                       base-loc (cond
+                                  (= scope :file) {:line 1 :col 1}
+                                  (= scope :docstring) doc-loc
+                                  :else (:location target))
+                       docstring-literal? (and (= scope :docstring) (some? doc-loc))]
+                   (->> compiled-forbid
+                        (mapcat
+                         (fn [{:keys [raw re]}]
+                           (keep
+                            (fn [{:keys [start end match]}]
+                              (let [enclosing (enclosing-lines-slice content line-starts start end)
+                                    allowed? (and (seq compiled-allow)
+                                                  (boolean (some #(re-find % enclosing) compiled-allow)))]
+                                (when-not allowed?
+                                  (let [loc (if use-offset?
+                                              (compute-match-location base-loc docstring-literal? line-starts start end)
+                                              (:location target))
+                                        display-match (truncate-match match 120)
+                                        finding-target (cond-> (dissoc target :missing-docstring?)
+                                                         loc (assoc :location loc))]
+                                    {:rule-id rule-id
+                                     :question-id nil
+                                     :check-type :forbid-patterns
+                                     :target finding-target
+                                     :severity severity
+                                     :predicate check
+                                     :evidence {:pattern raw
+                                                :match display-match}
+                                     :message (or (:message rule)
+                                                  (str "Forbidden pattern " (pr-str raw)
+                                                       " matched " (pr-str display-match) "."))}))))
+                            (find-regex-matches re content))))
+                        (sort-by (fn [f]
+                                   [(get-in f [:target :location :line] 0)
+                                    (get-in f [:target :location :col] 0)
+                                    (get-in f [:evidence :pattern] "")]))
+                        vec)))]
+           {:unit-id (:unit-id u)
             :rule rule
             :target target
             :deterministic? true
-            :extraction-error (assoc err :rule-id rule-id :target target)})
-         {:unit-id [rule-id p]
-          :rule rule
-          :target {:path p :scope :file}
-          :deterministic? true
-          :findings (vec (get findings-by-path p []))})))))
+            :findings findings})))
+     units)))
+
+(defn evaluate-deterministic-rule
+  "Evaluate a single deterministic rule purely against normalized FACTS
+   ({:files :all-files :clojure :changed-lines}). Returns evaluation unit specs
+   ready to be emitted by deterministic unit bthreads (zero decision-model calls)."
+  [rule {:keys [files all-files clojure] :as facts}]
+  (let [rule-id (:id rule)
+        check (:check rule)]
+    (if (= :forbid-patterns (:type check))
+      (evaluate-forbid-patterns-units rule facts)
+      (let [affected-paths (->> files (map (comp selector/normalize-path :path)) distinct sort vec)
+            full-paths (if (seq all-files)
+                         (->> all-files (map (comp selector/normalize-path :path)) distinct sort vec)
+                         affected-paths)
+            matched-affected (vec (filter facts/clojure-file?
+                                          (selector/select-files (:files rule) affected-paths)))
+            ns->paths (build-ns->paths clojure)
+            ;; For :module-encapsulation in Git diff mode, also inspect callers in full-paths
+            ;; that require a namespace defined in an affected file (catches moving a file private).
+            extra-encap-callers
+            (when (and (= :module-encapsulation (:type check))
+                       (seq all-files)
+                       (not= affected-paths full-paths))
+              (let [affected-set (set affected-paths)
+                    affected-ns (set (keep (fn [{:keys [path ns]}]
+                                             (when (contains? affected-set path) ns))
+                                           (:namespaces clojure)))
+                    matched-all-set (set (filter facts/clojure-file?
+                                                 (selector/select-files (:files rule) full-paths)))]
+                (->> (:requires clojure)
+                     (keep (fn [{:keys [path to]}]
+                             (when (and (contains? affected-ns to)
+                                        (contains? matched-all-set path))
+                               path)))
+                     distinct)))
+            target-paths (vec (sort (distinct (concat matched-affected extra-encap-callers))))
+            errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors clojure))
+            valid-paths (vec (remove #(contains? errors-by-path %) target-paths))
+            findings (case (:type check)
+                       :forbid-requires
+                       (evaluate-forbid-requires rule clojure valid-paths ns->paths)
+
+                       :module-encapsulation
+                       (evaluate-module-encapsulation rule clojure valid-paths ns->paths)
+
+                       :forbid-var-usages
+                       (evaluate-forbid-var-usages rule clojure valid-paths)
+
+                       [])
+            findings-by-path (group-by #(get-in % [:target :path]) findings)]
+        (vec
+         (for [p target-paths]
+           (if-let [err (get errors-by-path p)]
+             (let [target (cond-> {:path p :scope :file}
+                            (:location err) (assoc :location (:location err)))]
+               {:unit-id [rule-id p]
+                :rule rule
+                :target target
+                :deterministic? true
+                :extraction-error (assoc err :rule-id rule-id :target target)})
+             {:unit-id [rule-id p]
+              :rule rule
+              :target {:path p :scope :file}
+              :deterministic? true
+              :findings (vec (get findings-by-path p []))})))))))
 
 (defn resolve-deterministic-units
   "Expand all deterministic rules in RULES against normalized FACTS."
