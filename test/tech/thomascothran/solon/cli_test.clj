@@ -173,6 +173,37 @@
         (is (some? ex) (str "Expected cli-error for " bad-args))
         (is (= :solon/cli-error (:type (ex-data ex)))))))
 
+  (testing "--print-schema exits 0 and emits valid Draft 2020-12 JSON Schema"
+    (let [{:keys [exit-code out err]} (capture-cli ["--print-schema"])
+          parsed (json/read-str out :key-fn identity)]
+      (is (= 0 exit-code))
+      (is (str/blank? err))
+      (is (= "https://json-schema.org/draft/2020-12/schema" (get parsed "$schema")))
+      (is (= "#/definitions/Config" (get parsed "$ref")))))
+
+  (testing "CLI auto-discovers solon.json and fails closed with exit 2 when both solon.json and solon.edn exist"
+    (let [tmp (fs/create-temp-dir {:prefix "solon-cli-json-"})]
+      (try
+        (fs/create-dirs (fs/path tmp "src"))
+        (spit (str (fs/path tmp "src" "ok.clj")) "(ns ok)\n(defn f [] :ok)\n")
+        (spit (str (fs/path tmp "solon.json"))
+              (json/write-str
+               {"rules" [{"id" "no-todo"
+                          "files" ["src/**/*.clj"]
+                          "check" {"type" "forbid-patterns" "forbid" ["TODO"]}}]}))
+        (let [r1 (capture-cli ["--root" (str tmp)])]
+          (is (= 0 (:exit-code r1)))
+          (is (str/includes? (:out r1) "PASS")))
+        (spit (str (fs/path tmp "solon.edn"))
+              "{:rules [{:id :no-todo :files [\"src/**/*.clj\"] :check {:type :forbid-patterns :forbid [\"TODO\"]}}]}")
+        (let [r-ambig (capture-cli ["--root" (str tmp)])
+              r-explicit (capture-cli ["--root" (str tmp) "--config" (str (fs/path tmp "solon.json"))])]
+          (is (= 2 (:exit-code r-ambig)))
+          (is (str/includes? (:err r-ambig) "Ambiguous"))
+          (is (= 0 (:exit-code r-explicit))))
+        (finally
+          (fs/delete-tree tmp)))))
+
   (testing "bad flag or missing config exits 2"
     (is (= 2 (:exit-code (capture-cli ["--unknown-flag"]))))
     (is (= 2 (:exit-code (capture-cli ["--root" "nonexistent-dir-xyz"]))))))

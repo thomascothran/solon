@@ -4,6 +4,10 @@
          :requires ([tech.thomascothran.solon.cli :as cli])
          :task (System/exit (cli/run-cli *command-line-args*))}
 
+  schema {:doc "Print Draft 2020-12 JSON Schema for solon.json"
+          :requires ([tech.thomascothran.solon.core.config :as config])
+          :task (println (config/json-schema-string))}
+
   test {:doc "Run all unit, model-checking, and end-to-end tests"
         :extra-paths ["test"]
         :extra-deps {tech.thomascothran/pavlov-devtools {:mvn/version "5.1.318"}}

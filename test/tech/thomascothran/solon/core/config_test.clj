@@ -1,5 +1,6 @@
 (ns tech.thomascothran.solon.core.config-test
   (:require [clojure.test :refer [deftest is testing]]
+            [tech.thomascothran.pavlov.ai.json :as json]
             [tech.thomascothran.solon.core.config :as config]))
 
 (deftest resolve-valid-config-with-catalogs-test
@@ -212,7 +213,7 @@
 (deftest deterministic-graph-plugins-policy-config-test
   (testing "Valid deterministic, hybrid graph, :plugins, and :policy configs resolve cleanly"
     (let [edn-str (str "{:plugins [{:id :guard :bthread my.ns/make-guard :config {:limit 3}}"
-                       "           {:id :audit :bthread my.ns/make-audit :await? true :capabilities #{:clojure/symbols}}]"
+                       "           {:id :audit :bthread my.ns/make-audit :await true :capabilities #{:clojure/symbols}}]"
                        " :policy {:router my.ns/route-policy :config {:max-warns 1}}"
                        " :rules [{:id :encap"
                        "          :files [\"src/**/*.clj\"]"
@@ -235,13 +236,13 @@
                        "          :questions {:db {:type :noul :ask \"DB?\" :fail [:>= 0.8]}}}"
                        "         {:id :pure-fn-graph"
                        "          :files [\"src/**/domain/**/*.clj\"]"
-                       "          :graph {:edges :call :include-self? false}"
+                       "          :graph {:edges :call :include-self false}"
                        "          :questions {:db {:type :noul :ask \"DB?\" :fail [:>= 0.8]}}}]}")
           resolved (config/parse-edn-string edn-str)]
       (is (= 2 (count (:plugins resolved))))
       (is (= 'my.ns/make-guard (get-in resolved [:plugins 0 :bthread])))
-      (is (false? (get-in resolved [:plugins 0 :await?])))
-      (is (true? (get-in resolved [:plugins 1 :await?])))
+      (is (false? (get-in resolved [:plugins 0 :await])))
+      (is (true? (get-in resolved [:plugins 1 :await])))
       (is (= #{:clojure/symbols} (get-in resolved [:plugins 1 :capabilities])))
       (is (= 'my.ns/route-policy (get-in resolved [:policy :router])))
       (is (= {:max-warns 1} (get-in resolved [:policy :config])))
@@ -252,7 +253,7 @@
 
   (testing "Plugin-only config allows empty :rules and shorthand :policy symbol"
     (let [resolved (config/parse-edn-string
-                    "{:plugins [{:id :p1 :bthread my.ns/p1 :await? true}]
+                    "{:plugins [{:id :p1 :bthread my.ns/p1 :await true}]
                       :policy my.ns/route}")]
       (is (= [] (:rules resolved)))
       (is (= 'my.ns/route (get-in resolved [:policy :router])))))
@@ -433,3 +434,214 @@
                  (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest parse-json-config-and-edn-parity-test
+  (let [edn-str
+        (str "{:ignore [\".git/**\" \"target/**\"]\n"
+             " :provider {:type :openrouter\n"
+             "            :model \"typesafe/jev-1.14\"\n"
+             "            :timeout-ms 45000\n"
+             "            :headers {\"HTTP-Referer\" \"https://example.com\"\n"
+             "                      \"X-Title\" \"Solon\"}\n"
+             "            :extra-body {\"provider\" {\"order\" [\"DeepInfra\"]}}}\n"
+             " :cache {:enabled true :dir \".solon-cache\"}\n"
+             " :catalogs {:domains {:ledger \"Ledger domain\"\n"
+             "                      :billing \"Billing domain\"\n"
+             "                      :auth \"Auth domain\"}}\n"
+             " :contexts {:arch {:file \"docs/arch.md\"}\n"
+             "            :notes {:text \"Keep domain pure\"}\n"
+             "            :docs {:files {:overview \"docs/overview.md\"}}\n"
+             "            :globs {:files [\"docs/**/*.md\"]}}\n"
+             " :plugins [{:id :guard :bthread my.ns/make-guard :config {:max-calls 10 :nested {:retry-count 2}}}\n"
+             "           {:id :audit :bthread my.ns/make-audit :await true :capabilities #{:clojure/symbols :clojure/graph}}]\n"
+             " :policy {:router my.ns/route-policy :config {:max-warns 3 :nested {:strict-mode true}}}\n"
+             " :rules [{:id :pure-domain\n"
+             "          :files [\"src/domain/**\" \"!src/domain/test/**\"]\n"
+             "          :scope :public-fn\n"
+             "          :calls [\"clojure.java.io/*\"]\n"
+             "          :names [\"*-handler\"]\n"
+             "          :context [:arch :notes]\n"
+             "          :questions {:impl {:type :noul :ask \"Mentions SQL?\" :warn [:>= 0.5] :fail [:>= 0.8]}\n"
+             "                      :clarity {:type :score :ask \"Clear?\" :levels [\"Bad\" \"OK\" \"Great\"]\n"
+             "                                :warn {:score [:< 2.5] :confidence [:>= 0.7]}\n"
+             "                                :fail [:< 1.5]}\n"
+             "                      :owner {:type :choice :ask \"Owner?\" :options :domains\n"
+             "                              :warn {:not :ledger :confidence [:>= 0.6]}\n"
+             "                              :fail {:in #{:billing :auth} :p [:>= 0.8]}}}\n"
+             "          :verdict {:warn [:or [:>= :impl 0.5] [:score :clarity [:< 2.5]]]\n"
+             "                    :fail [:and [:>= :impl 0.8] [:not [:choice :owner {:is :ledger}]]]}}\n"
+             "         {:id :inline-ctx-and-opts\n"
+             "          :files [\"src/app/**\"]\n"
+             "          :context {:arch :arch :local {:text \"Inline guidance\"}}\n"
+             "          :questions {:cat {:type :choice :ask \"Kind?\" :options [:a :b] :fail {:is :b}}}}\n"
+             "         {:id :encap\n"
+             "          :files [\"src/**\"]\n"
+             "          :severity :warn\n"
+             "          :check {:type :module-encapsulation\n"
+             "                  :module-pattern \"src/domain/*\"\n"
+             "                  :public [\"api.clj\"]\n"
+             "                  :allow-facade false\n"
+             "                  :allow-same-module true}}\n"
+             "         {:id :no-todo\n"
+             "          :files [\"src/**\"]\n"
+             "          :scope :docstring\n"
+             "          :check {:type :forbid-patterns :forbid [\"TODO\"] :allow [\"TODO\\\\(#\\\\d+\\\\)\"]}}\n"
+             "         {:id :transitive-io\n"
+             "          :files [\"src/pure/**\"]\n"
+             "          :graph {:edges :call :include-self false :max-depth 3 :propagate :fail-only}\n"
+             "          :questions {:io {:type :noul :ask \"Does IO?\" :fail [:>= 0.8]}}}]}")
+        json-str
+        (json/write-str
+         {"$schema" "./solon.schema.json"
+          "ignore" [".git/**" "target/**"]
+          "provider" {"type" "openrouter"
+                      "model" "typesafe/jev-1.14"
+                      "timeout-ms" 45000
+                      "headers" {"HTTP-Referer" "https://example.com"
+                                 "X-Title" "Solon"}
+                      "extra-body" {"provider" {"order" ["DeepInfra"]}}}
+          "cache" {"enabled" true "dir" ".solon-cache"}
+          "catalogs" {"domains" {"ledger" "Ledger domain"
+                                 "billing" "Billing domain"
+                                 "auth" "Auth domain"}}
+          "contexts" {"arch" {"file" "docs/arch.md"}
+                      "notes" {"text" "Keep domain pure"}
+                      "docs" {"files" {"overview" "docs/overview.md"}}
+                      "globs" {"files" ["docs/**/*.md"]}}
+          "plugins" [{"id" "guard"
+                      "bthread" "my.ns/make-guard"
+                      "config" {"max-calls" 10 "nested" {"retry-count" 2}}}
+                     {"id" "audit"
+                      "bthread" "my.ns/make-audit"
+                      "await" true
+                      "capabilities" ["clojure/symbols" "clojure/graph"]}]
+          "policy" {"router" "my.ns/route-policy"
+                    "config" {"max-warns" 3 "nested" {"strict-mode" true}}}
+          "rules" [{"id" "pure-domain"
+                    "files" ["src/domain/**" "!src/domain/test/**"]
+                    "scope" "public-fn"
+                    "calls" ["clojure.java.io/*"]
+                    "names" ["*-handler"]
+                    "context" ["arch" "notes"]
+                    "questions" {"impl" {"type" "noul" "ask" "Mentions SQL?" "warn" [">=" 0.5] "fail" [">=" 0.8]}
+                                 "clarity" {"type" "score" "ask" "Clear?" "levels" ["Bad" "OK" "Great"]
+                                            "warn" {"score" ["<" 2.5] "confidence" [">=" 0.7]}
+                                            "fail" ["<" 1.5]}
+                                 "owner" {"type" "choice" "ask" "Owner?" "options" "domains"
+                                          "warn" {"not" "ledger" "confidence" [">=" 0.6]}
+                                          "fail" {"in" ["billing" "auth"] "p" [">=" 0.8]}}}
+                    "verdict" {"warn" ["or" [">=" "impl" 0.5] ["score" "clarity" ["<" 2.5]]]
+                               "fail" ["and" [">=" "impl" 0.8] ["not" ["choice" "owner" {"is" "ledger"}]]]}}
+                   {"id" "inline-ctx-and-opts"
+                    "files" ["src/app/**"]
+                    "context" {"arch" "arch" "local" {"text" "Inline guidance"}}
+                    "questions" {"cat" {"type" "choice" "ask" "Kind?" "options" ["a" "b"] "fail" {"is" "b"}}}}
+                   {"id" "encap"
+                    "files" ["src/**"]
+                    "severity" "warn"
+                    "check" {"type" "module-encapsulation"
+                             "module-pattern" "src/domain/*"
+                             "public" ["api.clj"]
+                             "allow-facade" false
+                             "allow-same-module" true}}
+                   {"id" "no-todo"
+                    "files" ["src/**"]
+                    "scope" "docstring"
+                    "check" {"type" "forbid-patterns" "forbid" ["TODO"] "allow" ["TODO\\(#\\d+\\)"]}}
+                   {"id" "transitive-io"
+                    "files" ["src/pure/**"]
+                    "graph" {"edges" "call" "include-self" false "max-depth" 3 "propagate" "fail-only"}
+                    "questions" {"io" {"type" "noul" "ask" "Does IO?" "fail" [">=" 0.8]}}}]})
+        from-edn  (config/parse-edn-string edn-str)
+        from-json (config/parse-json-string json-str)]
+    (testing "JSON and EDN produce identical canonical resolved configs"
+      (is (= from-edn from-json))
+      (is (not (contains? from-json :$schema))))
+
+    (testing "Selective key preservation: :headers and :extra-body keep string keys, plugin/policy :config keywordize"
+      (is (every? string? (keys (get-in from-json [:provider :headers]))))
+      (is (= "Solon" (get-in from-json [:provider :headers "X-Title"])))
+      (is (every? string? (keys (get-in from-json [:provider :extra-body]))))
+      (is (= ["DeepInfra"] (get-in from-json [:provider :extra-body "provider" "order"])))
+      (is (= {:max-calls 10 :nested {:retry-count 2}}
+             (get-in from-json [:plugins 0 :config])))
+      (is (= {:max-warns 3 :nested {:strict-mode true}}
+             (get-in from-json [:policy :config]))))
+
+    (testing "Policy shorthand string decodes to qualified symbol"
+      (let [cfg (config/parse-json-string
+                 (json/write-str
+                  {"policy" "my.ns/route-policy"
+                   "rules" [{"id" "r1" "files" ["src/**"]
+                             "check" {"type" "forbid-patterns" "forbid" ["TODO"]}}]}))]
+        (is (= {:router 'my.ns/route-policy} (:policy cfg)))))))
+
+(deftest renamed-boolean-keys-reject-question-mark-spellings-test
+  (testing "Old ? boolean keys are rejected in EDN"
+    (doseq [bad-cfg [{:cache {:enabled? true}
+                      :rules [{:id :r :files ["src/**"] :check {:type :forbid-patterns :forbid ["x"]}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :module-encapsulation :module-pattern "src/*" :allow-facade? false}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :check {:type :module-encapsulation :module-pattern "src/*" :allow-same-module? false}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :graph {:edges :require :include-self? false}
+                               :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
+                     {:plugins [{:id :p :bthread 'my.ns/p :await? true}]}]]
+      (let [ex (try (config/resolve-config bad-cfg) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected rejection for " (pr-str bad-cfg)))
+        (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+  (testing "Old ? boolean keys are rejected in JSON"
+    (doseq [bad-json [(json/write-str {"cache" {"enabled?" false}
+                                       "rules" [{"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "check" {"type" "module-encapsulation" "module-pattern" "src/*" "allow-facade?" false}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "graph" {"edges" "require" "include-self?" false}
+                                                 "questions" {"q" {"type" "noul" "ask" "Q?" "fail" [">=" 0.8]}}}]})
+                      (json/write-str {"plugins" [{"id" "p" "bthread" "my.ns/p" "await?" true}]})]]
+      (let [ex (try (config/parse-json-string bad-json) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected rejection for " bad-json))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))))
+
+(deftest parse-json-invalid-and-format-helpers-test
+  (testing "Invalid JSON syntax, non-object top-level, invalid $schema, and invalid semantic shapes fail closed"
+    (doseq [bad-json ["{not valid json"
+                      "[]"
+                      "\"hello\""
+                      (json/write-str {"$schema" 123
+                                       "rules" [{"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"$schema" "   "
+                                       "rules" [{"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"policy" "unqualified-fn"
+                                       "rules" [{"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"cache" {"enabled" "yes"}
+                                       "rules" [{"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "questions" {"q" {"type" "bogus" "ask" "Q?" "fail" [">=" 0.8]}}}]})]]
+      (let [ex (try (config/parse-json-string bad-json) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " bad-json))
+        (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+  (testing "config-format-for-path and parse-config-string dispatch by extension/format"
+    (is (= :json (config/config-format-for-path "solon.json")))
+    (is (= :json (config/config-format-for-path "/tmp/MY.JSON")))
+    (is (= :edn  (config/config-format-for-path "solon.edn")))
+    (is (nil? (config/config-format-for-path "solon.yaml")))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported Solon config format"
+                          (config/parse-config-string "{}" :yaml)))))
+
+(deftest json-schema-export-test
+  (let [js-map (config/json-schema)
+        js-str (config/json-schema-string)
+        parsed (json/read-str js-str :key-fn identity)]
+    (is (= "https://json-schema.org/draft/2020-12/schema" (:$schema js-map)))
+    (is (= "#/definitions/Config" (:$ref js-map)))
+    (is (= js-str (config/json-schema-string)) "JSON Schema serialization is deterministic")
+    (is (= "https://json-schema.org/draft/2020-12/schema" (get parsed "$schema")))
+    (is (= "string" (get-in parsed ["definitions" "Config" "properties" "$schema" "type"])))
+    (is (false? (get-in parsed ["definitions" "Cache" "additionalProperties"])))
+    (is (some #{"solon/mock"} (get-in parsed ["definitions" "Provider" "properties" "type" "enum"])))
+    (is (= ["dir" "enabled"] (vec (sort (keys (get-in parsed ["definitions" "Cache" "properties"])))))
+        "Cache schema properties are dir and enabled")))

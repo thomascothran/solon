@@ -195,7 +195,7 @@
                {:rules [{:id :domain-no-db
                          :files ["src/domain/*.clj"]
                          :graph {:edges :require
-                                 :include-self? false}
+                                 :include-self false}
                          :questions {:db {:type :noul :ask "DB?" :fail [:>= 0.80]}}}]})
           facts-ev {:files [{:path "src/domain/a.clj" :content "(ns domain.a)"}
                             {:path "src/infra/db.clj" :content "(ns infra.db)"}]
@@ -272,7 +272,7 @@
                                                     :location {:line 1 :col 24}}]
                                         :definitions [] :var-usages [] :errors []}})
                 :ai-config (mock/make-mock-ai-config {:calls-atom calls})
-                :plugins [{:id :short-circuit-guard :bthread-fn guard-fn :await? false}]})]
+                :plugins [{:id :short-circuit-guard :bthread-fn guard-fn :await false}]})]
       (is (= 0 (count @calls)) "Semantic model must not be called when short-circuited")
       (is (= :fail (get-in res [:policy-result :verdict])))
       (is (= 1 (count (get-in res [:policy-result :findings]))))

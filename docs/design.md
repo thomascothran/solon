@@ -62,7 +62,47 @@ lsc-alpha universal
 
 ---
 
-## Declarative Configuration (`solon.edn`)
+## Declarative Configuration (`solon.json` and `solon.edn`)
+
+Solon accepts configuration in either **JSON** (`solon.json`) or **EDN** (`solon.edn`). Both formats resolve to the exact same canonical Clojure config map before entering the engine:
+
+- **Discovery:** When `--config` / `:config` is omitted, `api/load-config` checks `<root>/solon.json` and `<root>/solon.edn`. If both exist (or neither exists), loading fails closed with `:solon/invalid-config` (exit code `2`). Explicit paths dispatch by extension (`.json` or `.edn`).
+- **Selective Malli JSON decoding:** JSON files are parsed with `:key-fn identity` and decoded through `core.config.schema/decode-json-config` so known config maps and identifier maps decode to keywords/sets/qualified symbols, `:provider :headers` and `:provider :extra-body` preserve exact string keys, `:plugins[].config` and `:policy :config` recursively keywordize, and an optional top-level `"$schema"` string is validated and stripped.
+- **JSON Schema export:** The same Malli registry produces a deterministic Draft 2020-12 JSON Schema via `config/json-schema`, `config/json-schema-string`, `bb schema`, and `--print-schema`.
+
+```lsc
+lsc-alpha universal
+  title Solon config discovery and decoding
+  accDescr: Whenever a caller loads config, Solon resolves the target file path (failing closed on ambiguous solon.json and solon.edn), decodes JSON via the Malli schema when the extension is .json, and runs semantic validation before returning the canonical config map.
+
+  actor caller as "Caller (CLI / Lib)"
+  participant loader as "Config Loader"
+  participant decoder as "Malli JSON Decoder"
+  participant validator as "Config Resolver"
+
+  var loader.explicit_path: bool
+  var loader.ambiguous: bool
+  var loader.is_json: bool
+
+  activation on caller ->> loader: load_config(root, config_opt)
+
+  if loader: not explicit_path and ambiguous
+    loader ->> caller: invalid_config(ambiguous)
+  else
+    if loader: is_json
+      loader ->> decoder: decode_json_config(raw_json_str_keys)
+      decoder ->> loader: canonical_raw_map
+    end
+    loader ->> validator: resolve_config(raw_map)
+    validator ->> loader: resolved_config
+    loader ->> caller: resolved_config
+  end
+```
+
+### Plain-Language Reading (Config Loading)
+
+- Whenever a caller invokes `load_config(root, config_opt)` without an explicit path and both `solon.json` and `solon.edn` exist, the loader must fail closed with `invalid_config(ambiguous)`.
+- Otherwise, when the resolved config file is JSON (`.json`), the loader must parse with string keys intact and pass it through the Malli JSON decoder before handing the canonical raw map to `resolve_config`, returning the validated `resolved_config` to the caller.
 
 ### Selector-Driven Question Rules
 

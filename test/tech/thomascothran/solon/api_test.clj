@@ -690,7 +690,7 @@
         (spit (str cfg-file)
               (pr-str {:plugins [{:id :custom-audit
                                   :bthread 'tech.thomascothran.solon.api-test/sample-solon-edn-plugin
-                                  :await? true
+                                  :await true
                                   :config {:severity :warn :message "Custom plugin warning"}}]
                        :policy {:router 'tech.thomascothran.solon.api-test/sample-solon-edn-policy
                                 :config {:promote-warn? true}}
@@ -936,6 +936,110 @@
                                  {:clean {:noul 0.95}})})]
           (is (= :pass (:verdict res)))
           (is (= ["app.io/make-bthreads"] @seen))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest json-config-discovery-and-execution-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-json-api-"})]
+    (try
+      (fs/create-dirs (fs/path tmp "src" "app"))
+      (spit (str (fs/path tmp "src" "app" "sample.clj"))
+            "(ns app.sample)\n(defn f [] \"TODO fix me\")\n")
+      (spit (str (fs/path tmp "solon.json"))
+            (json/write-str
+             {"$schema" "./solon.schema.json"
+              "cache" {"enabled" false}
+              "rules" [{"id" "no-todo"
+                        "files" ["src/**/*.clj"]
+                        "check" {"type" "forbid-patterns"
+                                 "forbid" ["TODO"]}
+                        "message" "Remove TODOs."}]}))
+
+      (testing "load-config and check! auto-discover solon.json"
+        (let [cfg (api/load-config {:root (str tmp)})]
+          (is (= [:no-todo] (mapv :id (:rules cfg))))
+          (is (false? (get-in cfg [:cache :enabled]))))
+        (let [res (api/check! {:root (str tmp)})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= 1 (get-in res [:policy-result :counts :fail])))))
+
+      (testing "Default discovery fails closed when both solon.json and solon.edn exist"
+        (spit (str (fs/path tmp "solon.edn"))
+              "{:rules [{:id :edn-rule :files [\"src/**/*.clj\"] :check {:type :forbid-patterns :forbid [\"FIXME\"]}}]}")
+        (let [ex (try (api/load-config {:root (str tmp)}) nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? ex))
+          (is (= :solon/invalid-config (:type (ex-data ex))))
+          (is (= :ambiguous-config (:reason (ex-data ex)))))
+
+        (testing "Explicit :config path resolves ambiguity for both .json and .edn"
+          (let [from-json (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.json"))})
+                from-edn  (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.edn"))})]
+            (is (= [:no-todo] (mapv :id (:rules from-json))))
+            (is (= [:edn-rule] (mapv :id (:rules from-edn)))))))
+
+      (testing "Unsupported explicit config extension fails closed"
+        (let [yaml-path (str (fs/path tmp "solon.yaml"))]
+          (spit yaml-path "rules: []\n")
+          (let [ex (try (api/load-config yaml-path) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (some? ex))
+            (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+      (testing "config-json-schema returns Draft 2020-12 JSON Schema map"
+        (is (= "https://json-schema.org/draft/2020-12/schema"
+               (:$schema (api/config-json-schema)))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest json-config-discovery-and-execution-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-json-api-"})]
+    (try
+      (fs/create-dirs (fs/path tmp "src" "app"))
+      (spit (str (fs/path tmp "src" "app" "sample.clj"))
+            "(ns app.sample)\n(defn f [] \"TODO fix me\")\n")
+      (spit (str (fs/path tmp "solon.json"))
+            (json/write-str
+             {"$schema" "./solon.schema.json"
+              "cache" {"enabled" false}
+              "rules" [{"id" "no-todo"
+                        "files" ["src/**/*.clj"]
+                        "check" {"type" "forbid-patterns"
+                                 "forbid" ["TODO"]}
+                        "message" "Remove TODOs."}]}))
+
+      (testing "load-config and check! auto-discover solon.json"
+        (let [cfg (api/load-config {:root (str tmp)})]
+          (is (= [:no-todo] (mapv :id (:rules cfg))))
+          (is (false? (get-in cfg [:cache :enabled]))))
+        (let [res (api/check! {:root (str tmp)})]
+          (is (= :fail (:verdict res)))
+          (is (= 1 (:exit-code res)))
+          (is (= 1 (get-in res [:policy-result :counts :fail])))))
+
+      (testing "Default discovery fails closed when both solon.json and solon.edn exist"
+        (spit (str (fs/path tmp "solon.edn"))
+              "{:rules [{:id :edn-rule :files [\"src/**/*.clj\"] :check {:type :forbid-patterns :forbid [\"FIXME\"]}}]}")
+        (let [ex (try (api/load-config {:root (str tmp)}) nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? ex))
+          (is (= :solon/invalid-config (:type (ex-data ex))))
+          (is (= :ambiguous-config (:reason (ex-data ex)))))
+
+        (testing "Explicit :config path resolves ambiguity for both .json and .edn"
+          (let [from-json (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.json"))})
+                from-edn  (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.edn"))})]
+            (is (= [:no-todo] (mapv :id (:rules from-json))))
+            (is (= [:edn-rule] (mapv :id (:rules from-edn)))))))
+
+      (testing "Unsupported explicit config extension fails closed"
+        (let [yaml-path (str (fs/path tmp "solon.yaml"))]
+          (spit yaml-path "rules: []\n")
+          (let [ex (try (api/load-config yaml-path) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (some? ex))
+            (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+      (testing "config-json-schema returns Draft 2020-12 JSON Schema map"
+        (is (= "https://json-schema.org/draft/2020-12/schema"
+               (:$schema (api/config-json-schema)))))
       (finally
         (fs/delete-tree tmp)))))
 

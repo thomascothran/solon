@@ -16,7 +16,7 @@
             [tech.thomascothran.solon.core.report :as report]))
 
 (defn- instantiate-plugin-bthreads
-  "Instantiate resolved plugin specs [{:id :bthread-fn :await? :config} ...] into
+  "Instantiate resolved plugin specs [{:id :bthread-fn :await :config} ...] into
    [name bthread] pairs for the bprogram. Each plugin constructor may return
    either a single Pavlov bthread or a map of {sub-id bthread}."
   [plugins ctx]
@@ -48,7 +48,7 @@
    {:policy-result ... :report ... :terminal-event ...}.
 
    Options:
-   - :config        resolved solon.edn config map
+   - :config        resolved Solon config map
    - :root          project root path
    - :dry-run?      skip cache and decision-model calls (default false)
    - :strict?       treat :warn as exit code 1 (default false)
@@ -59,7 +59,7 @@
                     (overrides :ai-config when supplied)
    - :io-dispatch!  optional custom :dispatch! fn for pavlov.io/make-subscriber!
    - :cache-bthread optional cache bthread (default in-memory noop cache bthreads)
-   - :plugins       optional seq of resolved plugin specs [{:id :bthread-fn :await? :config}]
+   - :plugins       optional seq of resolved plugin specs [{:id :bthread-fn :await :config}]
    - :policy-fn     optional custom policy router fn (default core.policy/route)
    - :policy-config optional config map passed to :policy-fn
    - :git-scope     optional resolved git scope metadata map
@@ -83,7 +83,7 @@
                                 (:plugins config))
                               [])
         expected-plugin-ids (->> effective-plugins
-                                 (filter :await?)
+                                 (filter :await)
                                  (map :id)
                                  set)
         plugin-ctx (cond-> {:config config

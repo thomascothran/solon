@@ -1,8 +1,10 @@
 (ns tech.thomascothran.solon.core.config
-  "Parse, validate, and resolve solon.edn configuration including reusable :catalogs
-   and :contexts."
+  "Parse, validate, and resolve Solon configuration (solon.json or solon.edn)
+   including reusable :catalogs and :contexts."
   (:require [clojure.edn :as edn]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [tech.thomascothran.pavlov.ai.json :as json]
+            [tech.thomascothran.solon.core.config.schema :as schema]))
 
 (def valid-scopes #{:file :public-fn :fn :docstring})
 (def valid-calls-scopes #{:fn :public-fn :docstring})
@@ -487,8 +489,8 @@
              :errors errs})
 
           :module-encapsulation
-          (let [unknown (remove #{:type :module-pattern :public :allow-facade?
-                                  :allow-same-module? :allow-from :allow-ns}
+          (let [unknown (remove #{:type :module-pattern :public :allow-facade
+                                  :allow-same-module :allow-from :allow-ns}
                                 (keys check))
                 mod-pat (:module-pattern check)
                 errs (cond-> []
@@ -502,11 +504,11 @@
                        (not (optional-pattern-seq? (:public check)))
                        (conj (str label " :public must be a vector of non-blank pattern strings"))
 
-                       (and (contains? check :allow-facade?) (not (boolean? (:allow-facade? check))))
-                       (conj (str label " :allow-facade? must be a boolean"))
+                       (and (contains? check :allow-facade) (not (boolean? (:allow-facade check))))
+                       (conj (str label " :allow-facade must be a boolean"))
 
-                       (and (contains? check :allow-same-module?) (not (boolean? (:allow-same-module? check))))
-                       (conj (str label " :allow-same-module? must be a boolean"))
+                       (and (contains? check :allow-same-module) (not (boolean? (:allow-same-module check))))
+                       (conj (str label " :allow-same-module must be a boolean"))
 
                        (not (optional-pattern-seq? (:allow-from check)))
                        (conj (str label " :allow-from must be a vector of non-blank pattern strings"))
@@ -517,12 +519,12 @@
                              :module-pattern (when (non-blank-string? mod-pat)
                                                (normalize-rel-path mod-pat))
                              :public (vec (or (:public check) []))
-                             :allow-facade? (if (contains? check :allow-facade?)
-                                              (:allow-facade? check)
-                                              true)
-                             :allow-same-module? (if (contains? check :allow-same-module?)
-                                                   (:allow-same-module? check)
-                                                   true)}
+                             :allow-facade (if (contains? check :allow-facade)
+                                             (:allow-facade check)
+                                             true)
+                             :allow-same-module (if (contains? check :allow-same-module)
+                                                  (:allow-same-module check)
+                                                  true)}
                       (seq (:allow-from check)) (assoc :allow-from (vec (:allow-from check)))
                       (seq (:allow-ns check))   (assoc :allow-ns (vec (:allow-ns check))))
              :errors errs})
@@ -582,10 +584,10 @@
   [graph scope-given label]
   (if-not (map? graph)
     {:errors [(str label " :graph must be a map")]}
-    (let [unknown (remove #{:edges :leaves :include-self? :max-depth :propagate} (keys graph))
+    (let [unknown (remove #{:edges :leaves :include-self :max-depth :propagate} (keys graph))
           edges (or (:edges graph) :require)
           propagate (or (:propagate graph) :all)
-          include-self? (if (contains? graph :include-self?) (:include-self? graph) true)
+          include-self? (if (contains? graph :include-self) (:include-self graph) true)
           max-depth (:max-depth graph)
           eff-scope (or scope-given (if (= edges :call) :fn :file))
           errs (cond-> []
@@ -599,7 +601,7 @@
                  (conj (str label " :graph :propagate must be one of " (pr-str valid-graph-propagate)))
 
                  (not (boolean? include-self?))
-                 (conj (str label " :graph :include-self? must be a boolean"))
+                 (conj (str label " :graph :include-self must be a boolean"))
 
                  (and (some? max-depth) (not (and (integer? max-depth) (pos? max-depth))))
                  (conj (str label " :graph :max-depth must be a positive integer"))
@@ -613,7 +615,7 @@
                  (and (= edges :call) (not (contains? #{:fn :public-fn} eff-scope)))
                  (conj (str label " :graph with :edges :call requires :scope :fn or :public-fn")))]
       {:graph (cond-> {:edges edges
-                       :include-self? include-self?
+                       :include-self include-self?
                        :propagate propagate}
                 (some? max-depth) (assoc :max-depth max-depth)
                 (seq (:leaves graph)) (assoc :leaves (vec (:leaves graph))))
@@ -820,8 +822,8 @@
                    label (str "Plugin #" idx (when pid (str " (" pid ")")))]
                (if-not (map? p)
                  {:errors [(str label " must be a map")]}
-                 (let [unknown (remove #{:id :bthread :await? :capabilities :config} (keys p))
-                       await? (if (contains? p :await?) (:await? p) false)
+                 (let [unknown (remove #{:id :bthread :await :capabilities :config} (keys p))
+                       await? (if (contains? p :await) (:await p) false)
                        caps (:capabilities p)
                        cfg (:config p)
                        errs (cond-> []
@@ -835,7 +837,7 @@
                               (conj (str label " :bthread must be a qualified symbol (e.g. my.ns/make-plugin) or function"))
 
                               (not (boolean? await?))
-                              (conj (str label " :await? must be a boolean"))
+                              (conj (str label " :await must be a boolean"))
 
                               (and (some? caps)
                                    (or (not (or (set? caps) (sequential? caps)))
@@ -847,7 +849,7 @@
                    {:plugin (when (empty? errs)
                               (cond-> {:id pid
                                        :bthread (:bthread p)
-                                       :await? await?}
+                                       :await await?}
                                 (seq caps) (assoc :capabilities (set caps))
                                 (some? cfg) (assoc :config cfg)))
                     :errors errs}))))
@@ -931,7 +933,7 @@
    Throws ex-info with {:type :solon/invalid-config :errors [...]} when invalid."
   [raw-config]
   (when-not (map? raw-config)
-    (throw (ex-info "Solon config must be an EDN map"
+    (throw (ex-info "Solon config must be a map"
                     {:type :solon/invalid-config
                      :errors ["Top-level config must be a map"]})))
   (let [catalogs (or (:catalogs raw-config) {})
@@ -971,7 +973,21 @@
                      (conj ":provider must be a map")
 
                      (and (some? cache-cfg) (not (map? cache-cfg)))
-                     (conj ":cache must be a map (e.g. {:enabled? true :dir \".solon-cache\"})"))
+                     (conj ":cache must be a map (e.g. {:enabled true :dir \".solon-cache\"})")
+
+                     (map? cache-cfg)
+                     (into (let [unknown (remove #{:enabled :dir} (keys cache-cfg))]
+                             (cond-> []
+                               (seq unknown)
+                               (conj (str ":cache has unknown keys: " (pr-str (vec unknown))))
+
+                               (and (contains? cache-cfg :enabled)
+                                    (not (boolean? (:enabled cache-cfg))))
+                               (conj ":cache :enabled must be a boolean")
+
+                               (and (contains? cache-cfg :dir)
+                                    (not (non-blank-string? (:dir cache-cfg))))
+                               (conj ":cache :dir must be a non-blank string")))))
         rule-results (when (sequential? raw-rules)
                        (map-indexed (fn [idx r]
                                       (resolve-and-validate-rule r idx catalogs contexts))
@@ -989,7 +1005,7 @@
                        (into (mapcat :errors) rule-results)
                        (into dup-errors))]
     (when (seq all-errors)
-      (throw (ex-info (str "Invalid solon.edn configuration:\n- " (str/join "\n- " all-errors))
+      (throw (ex-info (str "Invalid Solon configuration:\n- " (str/join "\n- " all-errors))
                       {:type :solon/invalid-config
                        :errors all-errors})))
     (cond-> {:ignore (vec ignore)
@@ -1011,3 +1027,47 @@
                                 {:type :solon/invalid-config
                                  :errors [(ex-message e)]}))))]
     (resolve-config raw)))
+
+(defn parse-json-string
+  "Parse a JSON config string (preserving exact string keys in :headers and
+   :extra-body via Malli schema decoding) and validate/resolve it."
+  [json-str]
+  (let [raw (try
+              (json/read-str json-str :key-fn identity)
+              (catch #?(:clj Exception :cljs :default) e
+                (throw (ex-info (str "Failed to parse solon.json: " (ex-message e))
+                                {:type :solon/invalid-config
+                                 :errors [(ex-message e)]}))))
+        decoded (schema/decode-json-config raw)]
+    (resolve-config decoded)))
+
+(defn config-format-for-path
+  "Infer config format (:json or :edn) from a file PATH extension, or nil if unsupported."
+  [path]
+  (when (string? path)
+    (let [lower (str/lower-case (str/trim path))]
+      (cond
+        (str/ends-with? lower ".json") :json
+        (str/ends-with? lower ".edn")  :edn
+        :else nil))))
+
+(defn parse-config-string
+  "Parse a Solon config string according to FORMAT (:json or :edn) and validate/resolve it."
+  [content format]
+  (case (keyword format)
+    :json (parse-json-string content)
+    :edn  (parse-edn-string content)
+    (throw (ex-info (str "Unsupported Solon config format: " (pr-str format)
+                         " (expected :json or :edn)")
+                    {:type :solon/invalid-config
+                     :format format}))))
+
+(defn json-schema
+  "Return the Draft 2020-12 JSON Schema map for solon.json."
+  []
+  (schema/json-schema))
+
+(defn json-schema-string
+  "Return the Draft 2020-12 JSON Schema for solon.json as a pretty-printed JSON string."
+  []
+  (schema/json-schema-string))

@@ -6,6 +6,7 @@
      2 - config, argument, or runtime error"
   (:require [clojure.string :as str]
             [tech.thomascothran.solon.api :as api]
+            [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.host.git :as host-git]))
 
 (def usage-text
@@ -17,7 +18,7 @@
     ""
     "Options:"
     "  --root <dir>              Project root directory (default: .)"
-    "  --config <file>           Path to solon.edn (default: <root>/solon.edn)"
+    "  --config <file>           Path to solon.json or solon.edn (default: auto-discover in <root>)"
     "  --provider <name>         Provider override: openrouter | typesafe | mock"
     "  --model <model-id>        Model override (e.g. typesafe/jev-1.14)"
     "  --mock-responses <file>   EDN map of mock answers (implies --provider mock)"
@@ -31,6 +32,7 @@
     "  --staged                  Evaluate staged changes in the Git index"
     "  --strict                  Treat :warn verdicts as exit code 1"
     "  --dry-run                 Match files/rules without calling decision models"
+    "  --print-schema            Print JSON Schema for solon.json and exit"
     "  -h, --help                Show this help message"
     ""
     "Examples:"
@@ -54,10 +56,11 @@
                :format :terminal
                :strict? false
                :dry-run? false
+               :print-schema? false
                :help? false}]
     (if-not xs
       (do
-        (when-not (:help? opts)
+        (when-not (or (:help? opts) (:print-schema? opts))
           (try
             (host-git/parse-scope-opts opts)
             (catch clojure.lang.ExceptionInfo e
@@ -75,6 +78,9 @@
 
           "--dry-run"
           (recur more (assoc opts :dry-run? true))
+
+          "--print-schema"
+          (recur more (assoc opts :print-schema? true))
 
           "--no-cache"
           (recur more (assoc opts :cache? false))
@@ -132,10 +138,18 @@
                err-fn #(binding [*out* *err*] (println %))}}]
    (try
      (let [opts (parse-args args)]
-       (if (:help? opts)
+       (cond
+         (:help? opts)
          (do
            (out-fn usage-text)
            0)
+
+         (:print-schema? opts)
+         (do
+           (out-fn (config/json-schema-string))
+           0)
+
+         :else
          (let [{:keys [exit-code report]}
                (execute (cond-> opts
                           http-post-fn (assoc :http-post-fn http-post-fn)))]

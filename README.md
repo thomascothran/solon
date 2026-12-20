@@ -14,9 +14,9 @@ Traditional linters excel at syntax and local static patterns, but cannot tell w
 
 ## Usage
 
-### Writing Rules (`solon.edn`)
+### Writing Rules (`solon.edn` or `solon.json`)
 
-Create a `solon.edn` file at your project root. A single configuration can combine semantic rules (`:noul`, `:choice`, and `:score` questions with calibrated `:warn`/`:fail` thresholds where `:fail` always takes precedence over `:warn`), scoped symbol/call selection, external context documents, hybrid transitive graph rules, and pure deterministic checks:
+Create a `solon.json` or `solon.edn` file at your project root (if both exist and `--config` is not passed, Solon fails closed with an ambiguity error). Both formats decode into the exact same canonical config map; `solon.json` uses a Malli schema that also exports a Draft 2020-12 JSON Schema for editor validation (`bb schema > solon.schema.json` or `bb solon --print-schema`, referenced via top-level `"$schema"`). A single configuration can combine semantic rules (`:noul`, `:choice`, and `:score` questions with calibrated `:warn`/`:fail` thresholds where `:fail` always takes precedence over `:warn`), scoped symbol/call selection, external context documents, hybrid transitive graph rules, and pure deterministic checks:
 
 ```clojure
 {:provider {:type :openrouter
@@ -221,7 +221,7 @@ Solon supports full symbol, import, Javadoc, typed-receiver call-usage, module-e
 
 ### Custom Pavlov Plugins & Policy Routers
 
-Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:
+Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` or `solon.json` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:
 
 ```clojure
 {:plugins [{:id :short-circuit-guard
@@ -229,15 +229,15 @@ Register custom Pavlov bthreads under `:plugins` and a custom policy router unde
             :config {:max-calls 10}}
            {:id :custom-audit
             :bthread my.app.solon-plugins/make-audit-bthread
-            :await? true
+            :await true
             :capabilities #{:clojure/symbols}}]
  :policy {:router my.app.solon-plugins/route-policy
           :config {:max-warns 3}}
  :rules [...]}
 ```
 
-- Guard plugins (`:await? false`, default) run alongside declarative rules, may block `:solon/cache-lookup`/`:solon/evaluate-model` and short-circuit units cleanly via `:solon/unit-skipped`, and may emit ad-hoc `:solon/finding` / `:solon/error` events.
-- Awaited contributor plugins (`:await? true`) hold `:solon/units-settled` until they emit `:solon/plugin-completed` (or fail closed via `:solon/plugin-failed`).
+- Guard plugins (`:await false`, default) run alongside declarative rules, may block `:solon/cache-lookup`/`:solon/evaluate-model` and short-circuit units cleanly via `:solon/unit-skipped`, and may emit ad-hoc `:solon/finding` / `:solon/error` events.
+- Awaited contributor plugins (`:await true`) hold `:solon/units-settled` until they emit `:solon/plugin-completed` (or fail closed via `:solon/plugin-failed`).
 - Custom policy routers receive `[results opts]` (with `:default-route` and `:config`) and fail closed if they throw or return an invalid policy result.
 
 ### CLI
@@ -261,6 +261,10 @@ bb solon --root examples/basic --mock-responses examples/basic/mock-responses.ed
 # Treat :warn verdicts as exit code 1; configure or bypass the SHA-256 disk cache
 bb solon --strict --cache-dir .solon-cache
 bb solon --no-cache
+
+# Emit Draft 2020-12 JSON Schema for solon.json editor autocomplete & validation
+bb schema > solon.schema.json
+bb solon --print-schema
 ```
 
 See [examples/basic/solon.edn](examples/basic/solon.edn) for a complete declarative rule configuration, and run `bb solon --help` for all flags.

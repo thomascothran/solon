@@ -20,7 +20,8 @@
     (is (false? (lang/lang-file? :clojure "src/main/java/com/acme/OrderService.java")))
     (is (true? (lang/supported-code-file? "src/main/java/com/acme/OrderService.java")))
     (is (nil? (lang/language-for-path "README.md")))
-    (is (false? (lang/supported-code-file? "solon.edn"))))
+    (is (false? (lang/supported-code-file? "solon.edn")))
+    (is (false? (lang/supported-code-file? "solon.json"))))
 
   (testing "default-dialect-for-path resolves dialect keywords per extension"
     (is (= :clj (lang/default-dialect-for-path "src/a.clj")))

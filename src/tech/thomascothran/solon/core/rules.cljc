@@ -173,8 +173,8 @@
         severity (or (:severity rule) :fail)
         mod-pattern (:module-pattern check)
         public-patterns (:public check)
-        allow-facade? (if (contains? check :allow-facade?) (:allow-facade? check) true)
-        allow-same-module? (if (contains? check :allow-same-module?) (:allow-same-module? check) true)
+        allow-facade? (if (contains? check :allow-facade) (:allow-facade check) true)
+        allow-same-module? (if (contains? check :allow-same-module) (:allow-same-module check) true)
         allow-from (:allow-from check)
         allow-ns (:allow-ns check)
         caller-set (set caller-paths)]
@@ -659,7 +659,7 @@
         rule-id (:id rule)
         graph-spec (:graph rule)
         edges-kind (or (:edges graph-spec) :require)
-        include-self? (if (contains? graph-spec :include-self?) (:include-self? graph-spec) true)
+        include-self? (if (contains? graph-spec :include-self) (:include-self graph-spec) true)
         max-depth (:max-depth graph-spec)
         leaves-patterns (:leaves graph-spec)
         source-files (if (seq all-files) all-files files)
@@ -780,7 +780,7 @@
   [{:keys [rule graph roots]} leaf-results]
   (let [rule-id (:id rule)
         graph-spec (:graph rule)
-        include-self? (if (contains? graph-spec :include-self?) (:include-self? graph-spec) true)
+        include-self? (if (contains? graph-spec :include-self) (:include-self graph-spec) true)
         max-depth (:max-depth graph-spec)
         propagate-mode (or (:propagate graph-spec) :all)
         nodes (:nodes graph)

@@ -2,11 +2,12 @@
   "Embeddable Babashka/Clojure library entrypoint for Solon.
 
    Primary functions:
-   - load-config    Load and resolve a solon.edn config file
-   - resolve-config Validate and resolve an in-memory config map
-   - format-report  Render a policy-result as :terminal, :markdown, :edn, or :json
-   - evaluate!      Run a single ad-hoc typed decision evaluation with fail-closed budget & schema validation
-   - check!         Run Solon against a project root and return structured results"
+   - load-config        Load and resolve a solon.json or solon.edn config file
+   - resolve-config     Validate and resolve an in-memory config map
+   - config-json-schema Return the JSON Schema map (or string via config/json-schema-string) for solon.json
+   - format-report      Render a policy-result as :terminal, :markdown, :edn, or :json
+   - evaluate!          Run a single ad-hoc typed decision evaluation with fail-closed budget & schema validation
+   - check!             Run Solon against a project root and return structured results"
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [tech.thomascothran.pavlov.ai :as ai]
@@ -33,19 +34,64 @@
   [raw-config]
   (config/resolve-config raw-config))
 
+(defn config-json-schema
+  "Return the Draft 2020-12 JSON Schema map for solon.json."
+  []
+  (config/json-schema))
+
+(defn- discover-config-path
+  "Discover default config path in ROOT-DIR checking solon.json and solon.edn.
+   Fails closed with :solon/invalid-config if both exist or neither exists."
+  [root-dir]
+  (let [json-path (str (fs/path root-dir "solon.json"))
+        edn-path  (str (fs/path root-dir "solon.edn"))
+        has-json? (fs/regular-file? json-path)
+        has-edn?  (fs/regular-file? edn-path)]
+    (cond
+      (and has-json? has-edn?)
+      (throw (ex-info (str "Ambiguous Solon configuration in " root-dir
+                           ": both solon.json and solon.edn exist. "
+                           "Pass --config / :config explicitly or remove one.")
+                      {:type :solon/invalid-config
+                       :reason :ambiguous-config
+                       :root root-dir
+                       :candidates [json-path edn-path]}))
+
+      has-json? json-path
+      has-edn?  edn-path
+
+      :else
+      (throw (ex-info (str "Config file not found in " root-dir
+                           ": expected solon.json or solon.edn")
+                      {:type :solon/invalid-config
+                       :root root-dir
+                       :candidates [json-path edn-path]})))))
+
 (defn load-config
-  "Load, validate, and resolve solon.edn from PATH or {:root :config}."
+  "Load, validate, and resolve solon.json or solon.edn from PATH or {:root :config}.
+   When an explicit path is given, dispatches by extension (.json or .edn).
+   When omitted, discovers <root>/solon.json or <root>/solon.edn and fails closed
+   if both exist."
   [path-or-opts]
-  (let [config-path (if (string? path-or-opts)
-                      path-or-opts
-                      (let [root-dir (or (:root path-or-opts) ".")]
-                        (or (:config path-or-opts)
-                            (str (fs/path root-dir "solon.edn")))))]
-    (when-not (fs/regular-file? config-path)
-      (throw (ex-info (str "Config file not found: " config-path)
+  (let [explicit-path (cond
+                        (string? path-or-opts) path-or-opts
+                        (map? path-or-opts)    (:config path-or-opts)
+                        :else nil)
+        config-path (if (some? explicit-path)
+                      (do
+                        (when-not (fs/regular-file? explicit-path)
+                          (throw (ex-info (str "Config file not found: " explicit-path)
+                                          {:type :solon/invalid-config
+                                           :config-path explicit-path})))
+                        explicit-path)
+                      (discover-config-path (or (when (map? path-or-opts) (:root path-or-opts)) ".")))
+        fmt (config/config-format-for-path config-path)]
+    (when-not fmt
+      (throw (ex-info (str "Unsupported config file extension for " config-path
+                           " (expected .json or .edn)")
                       {:type :solon/invalid-config
                        :config-path config-path})))
-    (config/parse-edn-string (slurp config-path))))
+    (config/parse-config-string (slurp config-path) fmt)))
 
 (defn format-report
   "Format POLICY-RESULT using FMT (:terminal, :markdown, :edn, :json)."
@@ -133,7 +179,7 @@
     (let [cfg-cache (:cache resolved-config)
           explicit-enabled? (cond
                               (some? cache?) (boolean cache?)
-                              (some? (:enabled? cfg-cache)) (boolean (:enabled? cfg-cache))
+                              (some? (:enabled cfg-cache)) (boolean (:enabled cfg-cache))
                               :else nil)
           has-explicit-dir? (boolean (or cache-dir (:dir cfg-cache)))
           default-enabled? (cond
@@ -273,14 +319,14 @@
 (defn- resolve-plugins!
   [config-plugins extra-plugins]
   (let [all-plugins (into (vec (or config-plugins [])) (or extra-plugins []))]
-    (mapv (fn [{:keys [id bthread bthread-fn await? capabilities config]}]
+    (mapv (fn [{:keys [id bthread bthread-fn await capabilities config]}]
             (when-not (keyword? id)
               (throw (ex-info (str "Plugin requires a keyword :id: " (pr-str id))
                               {:type :solon/plugin-error})))
             (let [f (resolve-callable-ref! (or bthread-fn bthread) "plugin" id)]
               (cond-> {:id id
                        :bthread-fn f
-                       :await? (boolean await?)}
+                       :await (boolean await)}
                 (seq capabilities) (assoc :capabilities (set capabilities))
                 (some? config)     (assoc :config config))))
           all-plugins)))
@@ -313,7 +359,7 @@
 
    Options:
    - :root           project root directory (default \".\")
-   - :config         config map, path to solon.edn, or nil (defaults to <root>/solon.edn)
+   - :config         config map, path to solon.json/solon.edn, or nil (discovers <root>/solon.json or <root>/solon.edn)
    - :provider       :openrouter | :openrouter-decisions | :typesafe | :typesafe-decisions | :mock
    - :model          model ID override string
    - :api-key        explicit API key override
