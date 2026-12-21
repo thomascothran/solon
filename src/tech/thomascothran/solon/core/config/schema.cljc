@@ -5,8 +5,7 @@
             [clojure.walk :as walk]
             [malli.core :as m]
             [malli.json-schema :as json-schema]
-            [malli.transform :as mt]
-            [tech.thomascothran.pavlov.ai.json :as json]))
+            [malli.transform :as mt]))
 
 (defn- keywordize-keys-deep
   "Recursively convert string keys to keywords inside Clojure plugin/policy :config maps."
@@ -113,7 +112,9 @@
          [:choice [:map (mp {:description "Categorical choice question."})
                    [:type [:= :choice]]
                    [:ask :string]
-                   [:options [:or :keyword [:map-of :keyword :string] [:vector :keyword]]]
+                   [:options (if strict?
+                               [:or :keyword [:map-of :keyword :string] [:vector :keyword]]
+                               [:or :keyword [:map-of :keyword :any] [:vector :keyword]])]
                    [:warn {:optional true} "ChoicePred"]
                    [:fail {:optional true} "ChoicePred"]
                    [:message {:optional true} :string]]]]
@@ -285,7 +286,10 @@
       [:ignore {:optional true} [:vector :string]]
       [:provider {:optional true} "Provider"]
       [:cache {:optional true} "Cache"]
-      [:catalogs {:optional true} [:map-of :keyword [:map-of :keyword :string]]]
+      [:catalogs {:optional true}
+       (if strict?
+         [:map-of :keyword [:map-of :keyword :string]]
+         [:map-of :keyword [:map-of :keyword :any]])]
       [:contexts {:optional true} [:map-of :keyword "ContextSpec"]]
       [:plugins {:optional true} [:vector "Plugin"]]
       [:policy {:optional true} "Policy"]
@@ -337,14 +341,19 @@
 
 (defn- normalize-json-schema-values
   "Convert keyword values (e.g. inside :enum / :const) to namespace-preserving
-   strings so any JSON serializer emits identical Draft 2020-12 JSON Schema."
+   strings and enforce Draft 2020-12 :minItems on fixed-arity tuple schemas."
   [x]
   (cond
     (map? x)
-    (reduce-kv (fn [acc k v]
-                 (assoc acc k (normalize-json-schema-values v)))
-               {}
-               x)
+    (let [m (reduce-kv (fn [acc k v]
+                         (assoc acc k (normalize-json-schema-values v)))
+                       {}
+                       x)]
+      (if (and (vector? (:prefixItems m))
+               (false? (:items m))
+               (not (contains? m :minItems)))
+        (assoc m :minItems (count (:prefixItems m)))
+        m))
 
     (vector? x)
     (mapv normalize-json-schema-values x)
@@ -368,6 +377,55 @@
     (string? k)  k
     :else        (str k)))
 
+(defn- char-code
+  [ch]
+  #?(:clj (int ch)
+     :cljs (.charCodeAt ch 0)))
+
+(defn- hex4
+  [n]
+  (let [digits "0123456789abcdef"]
+    (str (nth digits (bit-and (unsigned-bit-shift-right n 12) 0xf))
+         (nth digits (bit-and (unsigned-bit-shift-right n 8) 0xf))
+         (nth digits (bit-and (unsigned-bit-shift-right n 4) 0xf))
+         (nth digits (bit-and n 0xf)))))
+
+(defn- encode-json-string
+  "Encode a string per RFC 8259 without escaping '/' so output is byte-identical
+   across Babashka, JVM Clojure, and ClojureScript."
+  [s]
+  (let [sb #?(:clj (StringBuilder. (+ (count s) 2))
+              :cljs #js ["\""])]
+    #?(:clj (.append sb \"))
+    (dotimes [i (count s)]
+      (let [ch #?(:clj (.charAt ^String s i)
+                  :cljs (.charAt s i))
+            code (long (char-code ch))
+            out (cond
+                  (= code 0x22) "\\\""
+                  (= code 0x5c) "\\\\"
+                  (= code 0x08) "\\b"
+                  (= code 0x0c) "\\f"
+                  (= code 0x0a) "\\n"
+                  (= code 0x0d) "\\r"
+                  (= code 0x09) "\\t"
+                  (< code 0x20) (str "\\u" (hex4 code))
+                  :else ch)]
+        #?(:clj (.append sb out)
+           :cljs (.push sb out))))
+    #?(:clj (do (.append sb \") (.toString sb))
+       :cljs (do (.push sb "\"") (.join sb "")))))
+
+(defn- encode-json-primitive
+  [x]
+  (cond
+    (nil? x)     "null"
+    (boolean? x) (if x "true" "false")
+    (string? x)  (encode-json-string x)
+    (keyword? x) (encode-json-string (kw->json-string x))
+    (number? x)  (str x)
+    :else        (encode-json-string (str x))))
+
 (defn- encode-json-pretty
   [x indent]
   (let [pad (apply str (repeat indent "  "))
@@ -379,7 +437,7 @@
         (let [entries (sort-by #(json-key-str (key %)) x)
               lines (map (fn [[k v]]
                            (str child-pad
-                                (json/write-str (json-key-str k))
+                                (encode-json-string (json-key-str k))
                                 ": "
                                 (encode-json-pretty v (inc indent))))
                          entries)]
@@ -394,7 +452,7 @@
           (str "[\n" (str/join ",\n" lines) "\n" pad "]")))
 
       :else
-      (json/write-str x))))
+      (encode-json-primitive x))))
 
 (defn json-schema-string
   "Render the Solon JSON Schema as a deterministic, pretty-printed JSON string."

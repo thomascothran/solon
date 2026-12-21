@@ -25,6 +25,10 @@
   [x]
   (and (string? x) (not (str/blank? x))))
 
+(defn- non-blank-keyword?
+  [x]
+  (and (keyword? x) (not (str/blank? (name x)))))
+
 (defn normalize-rel-path
   "Normalize a repo-relative path string to POSIX slashes without leading './'."
   [p]
@@ -352,29 +356,78 @@
         :else
         [(str path-label " has unknown operator " (pr-str op))]))))
 
+(defn- validate-options-map
+  [opts path-label]
+  (cond
+    (not (map? opts))
+    [(str path-label " must be a map of 2-255 option-keyword -> non-blank description string")]
+
+    (or (< (count opts) 2) (> (count opts) 255))
+    [(str path-label " must contain 2-255 entries")]
+
+    :else
+    (reduce-kv
+     (fn [errs k v]
+       (cond-> errs
+         (not (non-blank-keyword? k))
+         (conj (str path-label " option key " (pr-str k) " must be a non-blank keyword"))
+
+         (not (non-blank-string? v))
+         (conj (str path-label " option " (pr-str k) " description must be a non-blank string"))))
+     []
+     opts)))
+
+(defn- validate-catalogs
+  [catalogs]
+  (if-not (map? catalogs)
+    [":catalogs must be a map of catalog-id -> options map"]
+    (reduce-kv
+     (fn [errs cat-id cat-opts]
+       (let [label (str ":catalogs " (pr-str cat-id))]
+         (cond-> errs
+           (not (non-blank-keyword? cat-id))
+           (conj (str label " key must be a non-blank keyword"))
+
+           true
+           (into (validate-options-map cat-opts label)))))
+     []
+     catalogs)))
+
 (defn- normalize-options
   [raw-options catalogs path-label]
   (cond
     (keyword? raw-options)
-    (if-let [catalog (get catalogs raw-options)]
-      (if (and (map? catalog) (>= (count catalog) 2) (<= (count catalog) 255))
-        {:options catalog :errors []}
-        {:errors [(str path-label " catalog " (pr-str raw-options) " must be a map of 2-255 options")]})
+    (if-let [catalog (when (map? catalogs) (get catalogs raw-options))]
+      (let [errs (validate-options-map catalog (str path-label " catalog " (pr-str raw-options)))]
+        (if (seq errs)
+          {:errors errs}
+          {:options catalog :errors []}))
       {:errors [(str path-label " references unknown catalog " (pr-str raw-options))]})
 
     (map? raw-options)
-    (if (and (>= (count raw-options) 2) (<= (count raw-options) 255))
-      {:options raw-options :errors []}
-      {:errors [(str path-label " :options map must contain 2-255 entries")]})
+    (let [errs (validate-options-map raw-options (str path-label " :options"))]
+      (if (seq errs)
+        {:errors errs}
+        {:options raw-options :errors []}))
 
     (sequential? raw-options)
-    (if (and (>= (count raw-options) 2) (<= (count raw-options) 255))
-      {:options (into {} (map (fn [opt]
-                                (let [k (if (keyword? opt) opt (keyword (str opt)))]
-                                  [k (name k)]))
-                              raw-options))
-       :errors []}
-      {:errors [(str path-label " :options sequence must contain 2-255 entries")]})
+    (let [bad-entries (remove #(or (non-blank-keyword? %) (non-blank-string? %)) raw-options)]
+      (cond
+        (or (< (count raw-options) 2) (> (count raw-options) 255))
+        {:errors [(str path-label " :options sequence must contain 2-255 entries")]}
+
+        (seq bad-entries)
+        {:errors [(str path-label " :options sequence entries must be non-blank keywords or strings; invalid: "
+                       (pr-str (vec bad-entries)))]}
+
+        :else
+        (let [opts (into {} (map (fn [opt]
+                                   (let [k (if (keyword? opt) opt (keyword opt))]
+                                     [k (name k)]))
+                                 raw-options))]
+          (if (< (count opts) 2)
+            {:errors [(str path-label " :options sequence must contain at least 2 distinct entries")]}
+            {:options opts :errors []}))))
 
     :else
     {:errors [(str path-label " :choice question requires :options map, sequence, or catalog keyword")]}))
@@ -936,19 +989,25 @@
     (throw (ex-info "Solon config must be a map"
                     {:type :solon/invalid-config
                      :errors ["Top-level config must be a map"]})))
-  (let [catalogs (or (:catalogs raw-config) {})
+  (let [catalogs (if (contains? raw-config :catalogs)
+                   (if (nil? (:catalogs raw-config)) {} (:catalogs raw-config))
+                   {})
         ctx-res (resolve-and-validate-contexts (:contexts raw-config))
         contexts (:contexts ctx-res)
         plugins-res (resolve-and-validate-plugins (:plugins raw-config))
         policy-res (resolve-and-validate-policy (:policy raw-config))
         ignore (or (:ignore raw-config) default-ignore)
-        provider (merge default-provider (:provider raw-config))
+        raw-prov (:provider raw-config)
+        provider (cond
+                   (nil? raw-prov) default-provider
+                   (map? raw-prov) (merge default-provider raw-prov)
+                   :else raw-prov)
         cache-cfg (:cache raw-config)
         raw-rules (if (contains? raw-config :rules) (:rules raw-config) [])
         has-plugins? (boolean (seq (:plugins plugins-res)))
         top-errors (cond-> []
-                     (not (map? catalogs))
-                     (conj ":catalogs must be a map of catalog-id -> options map")
+                     true
+                     (into (validate-catalogs catalogs))
 
                      (seq (:errors ctx-res))
                      (into (:errors ctx-res))

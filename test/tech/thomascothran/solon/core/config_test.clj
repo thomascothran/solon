@@ -644,4 +644,91 @@
     (is (false? (get-in parsed ["definitions" "Cache" "additionalProperties"])))
     (is (some #{"solon/mock"} (get-in parsed ["definitions" "Provider" "properties" "type" "enum"])))
     (is (= ["dir" "enabled"] (vec (sort (keys (get-in parsed ["definitions" "Cache" "properties"])))))
-        "Cache schema properties are dir and enabled")))
+        "Cache schema properties are dir and enabled")
+    (is (not (clojure.string/includes? js-str "\\/"))
+        "JSON Schema serialization does not escape forward slashes (identical in bb and clj)")
+    (testing "Every fixed-arity tuple schema (prefixItems + items:false) includes exact minItems"
+      (let [tuples (atom [])]
+        (letfn [(walk-schema [path x]
+                  (cond
+                    (map? x)
+                    (do
+                      (when (and (vector? (:prefixItems x)) (false? (:items x)))
+                        (swap! tuples conj [path x]))
+                      (doseq [[k v] x] (walk-schema (conj path k) v)))
+                    (sequential? x)
+                    (doseq [[i v] (map-indexed vector x)]
+                      (walk-schema (conj path i) v))))]
+          (walk-schema [] js-map))
+        (is (= 5 (count @tuples)))
+        (doseq [[path node] @tuples]
+          (is (= (count (:prefixItems node)) (:minItems node))
+              (str "Tuple at " path " must set :minItems equal to (count :prefixItems)")))))))
+
+(deftest critical-config-validation-bugs-test
+  (testing "Corrupt :options maps, sequences, and :catalogs fail closed in JSON and EDN"
+    (doseq [bad-json [(json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "questions" {"q" {"type" "choice"
+                                                                   "ask" "Pick?"
+                                                                   "options" {"a" 123 "b" "ok"}
+                                                                   "fail" {"is" "a"}}}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "questions" {"q" {"type" "choice"
+                                                                   "ask" "Pick?"
+                                                                   "options" {"a" "   " "b" "ok"}
+                                                                   "fail" {"is" "a"}}}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "questions" {"q" {"type" "choice"
+                                                                   "ask" "Pick?"
+                                                                   "options" ["a" 123]
+                                                                   "fail" {"is" "a"}}}}]})
+                      (json/write-str {"rules" [{"id" "r" "files" ["src/**"]
+                                                 "questions" {"q" {"type" "choice"
+                                                                   "ask" "Pick?"
+                                                                   "options" ["a" "a"]
+                                                                   "fail" {"is" "a"}}}}]})
+                      (json/write-str {"catalogs" {"domains" {"a" 123 "b" "ok"}}
+                                       "rules" [{"id" "r" "files" ["src/**"]
+                                                 "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"catalogs" {"domains" ["a" "b"]}
+                                       "rules" [{"id" "r" "files" ["src/**"]
+                                                 "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})
+                      (json/write-str {"catalogs" false
+                                       "rules" [{"id" "r" "files" ["src/**"]
+                                                 "check" {"type" "forbid-patterns" "forbid" ["x"]}}]})]]
+      (let [ex (try (config/parse-json-string bad-json) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " bad-json))
+        (is (= :solon/invalid-config (:type (ex-data ex))))))
+    (doseq [bad-edn [{:rules [{:id :r :files ["src/**"]
+                               :questions {:q {:type :choice :ask "Pick?"
+                                               :options {"a" "A" "b" "B"}
+                                               :fail {:is :a}}}}]}
+                     {:rules [{:id :r :files ["src/**"]
+                               :questions {:q {:type :choice :ask "Pick?"
+                                               :options {:a 123 :b "B"}
+                                               :fail {:is :a}}}}]}
+                     {:catalogs {:domains {:a "ok" :b ""}}
+                      :rules [{:id :r :files ["src/**"]
+                               :check {:type :forbid-patterns :forbid ["x"]}}]}]]
+      (let [ex (try (config/resolve-config bad-edn) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected invalid-config for " (pr-str bad-edn)))
+        (is (= :solon/invalid-config (:type (ex-data ex)))))))
+
+  (testing "Non-map :provider fails closed with :solon/invalid-config instead of crashing"
+    (doseq [bad-prov ["mock" 123 ["mock"] true]]
+      (let [ex-json (try (config/parse-json-string
+                          (json/write-str {"provider" bad-prov
+                                           "rules" [{"id" "r" "files" ["src/**"]
+                                                     "check" {"type" "forbid-patterns" "forbid" ["x"]}}]}))
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))
+            ex-edn  (try (config/resolve-config
+                          {:provider bad-prov
+                           :rules [{:id :r :files ["src/**"]
+                                    :check {:type :forbid-patterns :forbid ["x"]}}]})
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex-json) (str "Expected invalid-config JSON for provider " (pr-str bad-prov)))
+        (is (= :solon/invalid-config (:type (ex-data ex-json))))
+        (is (some? ex-edn) (str "Expected invalid-config EDN for provider " (pr-str bad-prov)))
+        (is (= :solon/invalid-config (:type (ex-data ex-edn))))))))
