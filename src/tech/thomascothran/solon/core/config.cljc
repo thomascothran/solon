@@ -3,7 +3,7 @@
    including reusable :catalogs and :contexts."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
-            [tech.thomascothran.pavlov.ai.json :as json]
+            #?(:clj [tech.thomascothran.pavlov.ai.json :as json])
             [tech.thomascothran.solon.core.config.schema :as schema]))
 
 (def valid-scopes #{:file :public-fn :fn :docstring})
@@ -120,8 +120,8 @@
                 (let [errs (reduce-kv
                              (fn [acc fk fv]
                                (cond-> acc
-                                 (not (or (keyword? fk) (non-blank-string? fk)))
-                                 (conj (str path-label " :files map key must be a keyword or non-blank string (got " (pr-str fk) ")"))
+                                 (not (or (non-blank-keyword? fk) (non-blank-string? fk)))
+                                 (conj (str path-label " :files map key must be a non-blank keyword or string (got " (pr-str fk) ")"))
 
                                  (not (safe-relative-path? fv))
                                  (conj (str path-label " :files entry " (pr-str fk) " must be a safe repo-relative path string (got " (pr-str fv) ")"))))
@@ -148,9 +148,9 @@
     (reduce-kv
       (fn [{:keys [contexts errors]} ctx-id raw-spec]
         (let [label (str ":contexts " (pr-str ctx-id))]
-          (if-not (keyword? ctx-id)
+          (if-not (non-blank-keyword? ctx-id)
             {:contexts contexts
-             :errors (conj errors (str label " key must be a keyword"))}
+             :errors (conj errors (str label " key must be a non-blank keyword"))}
             (let [res (validate-context-spec raw-spec label)]
               {:contexts (if (seq (:errors res))
                            contexts
@@ -198,9 +198,9 @@
         (fn [{:keys [context errors]} k v]
           (let [entry-label (str path-label " :context " (pr-str k))]
             (cond
-              (not (keyword? k))
+              (not (non-blank-keyword? k))
               {:context context
-               :errors (conj errors (str entry-label " key must be a keyword"))}
+               :errors (conj errors (str entry-label " key must be a non-blank keyword"))}
 
               (keyword? v)
               (if (contains? contexts v)
@@ -439,8 +439,8 @@
       {:errors [(str label " must be a map")]}
       (let [q-type (:type q)
             base-errors (cond-> []
-                          (not (keyword? q-id))
-                          (conj (str label " key must be a keyword"))
+                          (not (non-blank-keyword? q-id))
+                          (conj (str label " key must be a non-blank keyword"))
 
                           (not (contains? valid-question-types q-type))
                           (conj (str label " :type must be one of :noul, :score, :choice"))
@@ -701,8 +701,8 @@
                         (or (:scope rule) :file))
                 severity (or (:severity rule) :fail)
                 base-errors (cond-> []
-                              (not (keyword? rule-id))
-                              (conj (str label " requires a keyword :id"))
+                              (not (non-blank-keyword? rule-id))
+                              (conj (str label " requires a non-blank keyword :id"))
 
                               (not (non-empty-pattern-seq? (:files rule)))
                               (conj (str label " requires a non-empty vector of file pattern strings in :files"))
@@ -765,8 +765,8 @@
                         (or has-calls? has-names?) (or (:scope rule) :fn)
                         :else      (or (:scope rule) :file))
                 base-errors (cond-> []
-                              (not (keyword? rule-id))
-                              (conj (str label " requires a keyword :id"))
+                              (not (non-blank-keyword? rule-id))
+                              (conj (str label " requires a non-blank keyword :id"))
 
                               (not (non-empty-pattern-seq? (:files rule)))
                               (conj (str label " requires a non-empty vector of file pattern strings in :files"))
@@ -883,8 +883,8 @@
                               (seq unknown)
                               (conj (str label " has unknown keys: " (pr-str (vec unknown))))
 
-                              (not (keyword? pid))
-                              (conj (str label " requires a keyword :id"))
+                              (not (non-blank-keyword? pid))
+                              (conj (str label " requires a non-blank keyword :id"))
 
                               (not (valid-callable-ref? (:bthread p)))
                               (conj (str label " :bthread must be a qualified symbol (e.g. my.ns/make-plugin) or function"))
@@ -894,8 +894,8 @@
 
                               (and (some? caps)
                                    (or (not (or (set? caps) (sequential? caps)))
-                                       (not (every? keyword? caps))))
-                              (conj (str label " :capabilities must be a set or vector of capability keywords"))
+                                       (not (every? non-blank-keyword? caps))))
+                              (conj (str label " :capabilities must be a set or vector of non-blank capability keywords"))
 
                               (and (some? cfg) (not (map? cfg)))
                               (conj (str label " :config must be a map")))]
@@ -1087,12 +1087,43 @@
                                  :errors [(ex-message e)]}))))]
     (resolve-config raw)))
 
+(defn- content-after-root
+  "Return the text following the first complete object or array in JSON string S,
+   or nil when S has none. S must already have parsed, so brackets are balanced."
+  [s]
+  (loop [i 0 depth 0 in-string? false]
+    (when (< i (count s))
+      (let [ch (nth s i)]
+        (if in-string?
+          (case ch
+            \\ (recur (+ i 2) depth true)
+            \" (recur (inc i) depth false)
+            (recur (inc i) depth true))
+          (case ch
+            \" (recur (inc i) depth true)
+            (\{ \[) (recur (inc i) (inc depth) false)
+            (\} \]) (if (= 1 depth)
+                    (subs s (inc i))
+                    (recur (inc i) (dec depth) false))
+            (recur (inc i) depth false)))))))
+
+(defn- read-json
+  "Parse JSON string S with exact string keys, rejecting content after the root
+   value (the JVM and Babashka parsers stop at the first value and ignore the rest)."
+  [s]
+  (let [value #?(:clj (json/read-str s :key-fn identity)
+                 :cljs (js->clj (js/JSON.parse s)))
+        trailing (content-after-root s)]
+    (when-not (str/blank? trailing)
+      (throw (ex-info "Unexpected content after the root JSON value" {})))
+    value))
+
 (defn parse-json-string
   "Parse a JSON config string (preserving exact string keys in :headers and
    :extra-body via Malli schema decoding) and validate/resolve it."
   [json-str]
   (let [raw (try
-              (json/read-str json-str :key-fn identity)
+              (read-json json-str)
               (catch #?(:clj Exception :cljs :default) e
                 (throw (ex-info (str "Failed to parse solon.json: " (ex-message e))
                                 {:type :solon/invalid-config

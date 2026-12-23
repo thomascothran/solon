@@ -301,7 +301,7 @@ bb solon --commit abc1234
 bb solon --staged --strict
 ```
 
-- Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, `solon.edn :ignore`, and `--root` subdirectory scoping still apply.
+- Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, config `:ignore`, and `--root` subdirectory scoping still apply.
 - Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
 - **Hunk-level symbol filtering:** In Git-scoped mode, symbol scopes (`:public-fn`, `:fn`, `:docstring`) automatically filter to definitions overlapping changed diff hunks rather than re-evaluating untouched functions in the same file.
 - **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure and JS/TS files (plus `tsconfig.json`/`jsconfig.json`) from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.

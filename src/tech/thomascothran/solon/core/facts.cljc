@@ -3,7 +3,7 @@
    multi-language fact merging, source slicing, and rule-to-unit expansion.
 
    What it owns:
-     - Deriving required extractor capabilities from resolved solon.edn config
+     - Deriving required extractor capabilities from resolved config
        (so pure :file configs never invoke language analyzers).
      - Partitioning matched files across registered languages (via core.lang).
      - Merging normalized per-language code facts into one deterministic map.

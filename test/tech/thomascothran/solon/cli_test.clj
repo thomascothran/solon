@@ -179,7 +179,7 @@
       (is (= 0 exit-code))
       (is (str/blank? err))
       (is (= "https://json-schema.org/draft/2020-12/schema" (get parsed "$schema")))
-      (is (= "#/definitions/Config" (get parsed "$ref")))))
+      (is (= "#/$defs/Config" (get parsed "$ref")))))
 
   (testing "CLI auto-discovers solon.json and fails closed with exit 2 when both solon.json and solon.edn exist"
     (let [tmp (fs/create-temp-dir {:prefix "solon-cli-json-"})]

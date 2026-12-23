@@ -1,6 +1,6 @@
 (ns tech.thomascothran.solon.host.fs
   "Babashka filesystem adapter: discovers repo files respecting .gitignore and
-   solon.edn :ignore patterns, reads UTF-8 file contents, and resolves external
+   config :ignore patterns, reads UTF-8 file contents, and resolves external
    context specs safely within the project root."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]

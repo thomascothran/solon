@@ -1,7 +1,8 @@
 (ns tech.thomascothran.solon.core.config.schema
   "Malli schema for Solon configuration (solon.json / solon.edn), selective JSON
    decoding into canonical Clojure config data, and JSON Schema export."
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [clojure.walk :as walk]
             [malli.core :as m]
             [malli.json-schema :as json-schema]
@@ -14,21 +15,19 @@
     (walk/keywordize-keys x)
     x))
 
+(def ^:private qualified-symbol-pattern
+  "Shared by the JSON decoder and the exported JSON Schema so both accept exactly
+   the same strings."
+  "^[^/\\s]+/[^/\\s]+$")
+
 (defn- decode-qualified-symbol
   "Safely decode a JSON string like \"my.ns/fn\" into a qualified Clojure symbol.
-   Leaves non-strings or malformed strings unchanged so semantic validation reports
-   a clear config error."
+   Leaves non-strings or malformed strings (including any with surrounding
+   whitespace) unchanged so semantic validation reports a clear config error."
   [x]
-  (if (and (string? x) (not (str/blank? x)))
-    (let [trimmed (str/trim x)
-          idx (str/index-of trimmed "/")]
-      (if (and idx
-               (pos? idx)
-               (< (inc idx) (count trimmed))
-               (nil? (str/index-of trimmed "/" (inc idx)))
-               (not (re-find #"\s" trimmed)))
-        (symbol (subs trimmed 0 idx) (subs trimmed (inc idx)))
-        x))
+  (if (and (string? x) (re-matches (re-pattern qualified-symbol-pattern) x))
+    (let [idx (str/index-of x "/")]
+      (symbol (subs x 0 idx) (subs x (inc idx))))
     x))
 
 (defn- dispatch-type
@@ -49,18 +48,55 @@
       :deterministic
       :semantic)))
 
+(defn- dispatch-shape
+  "Dispatch lenient decoding by JSON shape alone, never by whether the contents are
+   valid."
+  [x]
+  (cond
+    (map? x)        :object
+    (sequential? x) :array
+    (string? x)     :string
+    :else           :other))
+
+(defn- by-shape
+  "Lenient decode schema choosing a branch from SHAPE->SCHEMA (:object, :array,
+   :string). Unlike :or, an invalid nested value cannot roll back the decoding of
+   its siblings, and unlisted shapes pass through unchanged."
+  [shape->schema]
+  (-> [:multi {:dispatch dispatch-shape}]
+      (into shape->schema)
+      (conj [::m/default :any])))
+
 (defn- map-props
   [closed? extra]
   (cond-> (or extra {})
     closed? (assoc :closed true)))
 
+(def ^:private non-blank
+  "A string with at least one non-whitespace character."
+  [:string {:min 1 :json-schema/pattern "\\S"}])
+
+(def ^:private identifier
+  "A keyword identifier written as a non-blank string in JSON."
+  [:keyword {:json-schema/minLength 1 :json-schema/pattern "\\S"}])
+
+(def ^:private identifier-keys
+  "Properties for :map-of schemas keyed by identifiers. JSON Schema constrains
+   object keys through propertyNames, which Malli does not derive itself."
+  {:json-schema/propertyNames {:minLength 1 :pattern "\\S"}})
+
+(def ^:private non-blanks [:vector non-blank])
+(def ^:private non-empty-non-blanks [:vector {:min 1} non-blank])
+
 (defn- build-registry
   "Build the Malli schema registry.
    When STRICT? is true (for JSON Schema export), maps are closed and :multi
    schemas omit lenient default branches so editors flag unknown keys and types.
-   When STRICT? is false (for JSON decoding), maps stay open and :multi includes
-   lenient defaults so unknown keys/types still decode cleanly for resolve-config
-   to report domain-level errors."
+   When STRICT? is false (for JSON decoding), maps stay open, :multi includes
+   lenient defaults, and alternatives dispatch on shape (see by-shape) rather than
+   using :or or :tuple. Malli's :or undoes decoding when any nested value is
+   invalid, and :tuple pads short arrays with nil; either would make
+   resolve-config report errors about values the user never wrote."
   [strict?]
   (let [mp (fn
              ([] (map-props strict? nil))
@@ -82,114 +118,151 @@
         graph-propagate-schema (if strict?
                                  [:enum :all :fail-only]
                                  :keyword)
+        options-map-schema [:map-of (merge identifier-keys {:min 2 :max 255})
+                            identifier (if strict? non-blank :any)]
+        options-schema (if strict?
+                         [:or
+                          identifier
+                          options-map-schema
+                          [:vector {:min 2 :max 255} identifier]]
+                         (by-shape {:string identifier
+                                    :object options-map-schema
+                                    :array  [:vector identifier]}))
         context-spec-schema
         (if strict?
           [:or
            [:map (mp {:description "Single repo-relative context file."})
-            [:file :string]]
+            [:file non-blank]]
            [:map (mp {:description "Multiple repo-relative context files (glob vector or named map)."})
-            [:files [:or [:vector :string] [:map-of :keyword :string]]]]
+            [:files [:or
+                     non-empty-non-blanks
+                     [:map-of (assoc identifier-keys :min 1) identifier non-blank]]]]
            [:map (mp {:description "Inline context text."})
-            [:text :string]]]
+            [:text non-blank]]]
           [:map
-           [:file {:optional true} :string]
-           [:files {:optional true} [:or [:vector :string] [:map-of :keyword :string]]]
-           [:text {:optional true} :string]])
+           [:files {:optional true} (by-shape {:object [:map-of identifier :any]})]])
+        rule-context-schema
+        (if strict?
+          [:or
+           [:vector {:min 1 :json-schema/uniqueItems true} identifier]
+           [:map-of (assoc identifier-keys :min 1) identifier [:or identifier "ContextSpec"]]]
+          (by-shape {:array  [:vector identifier]
+                     :object [:map-of identifier (by-shape {:string identifier
+                                                            :object "ContextSpec"})]}))
         question-branches
         [[:noul [:map (mp {:description "Binary probability (noul) question."})
                  [:type [:= :noul]]
-                 [:ask :string]
+                 [:ask non-blank]
                  [:warn {:optional true} "ComparisonPred"]
                  [:fail {:optional true} "ComparisonPred"]
-                 [:message {:optional true} :string]]]
-         [:score [:map (mp {:description "Ordinal rubric score question (1..N levels)."})
+                 [:message {:optional true} non-blank]]]
+         [:score [:map (mp {:description "Ordinal rubric score question (2-10 levels)."})
                   [:type [:= :score]]
-                  [:ask :string]
-                  [:levels [:vector :string]]
+                  [:ask non-blank]
+                  [:levels [:vector {:min 2 :max 10} non-blank]]
                   [:warn {:optional true} "ScorePred"]
                   [:fail {:optional true} "ScorePred"]
-                  [:message {:optional true} :string]]]
+                  [:message {:optional true} non-blank]]]
          [:choice [:map (mp {:description "Categorical choice question."})
                    [:type [:= :choice]]
-                   [:ask :string]
-                   [:options (if strict?
-                               [:or :keyword [:map-of :keyword :string] [:vector :keyword]]
-                               [:or :keyword [:map-of :keyword :any] [:vector :keyword]])]
+                   [:ask non-blank]
+                   [:options options-schema]
                    [:warn {:optional true} "ChoicePred"]
                    [:fail {:optional true} "ChoicePred"]
-                   [:message {:optional true} :string]]]]
+                   [:message {:optional true} non-blank]]]]
         check-branches
         [[:forbid-requires [:map (mp {:description "Deterministic check forbidding matching imports/requires."})
                             [:type [:= :forbid-requires]]
-                            [:forbid-ns {:optional true} [:vector :string]]
-                            [:forbid-files {:optional true} [:vector :string]]
-                            [:allow-ns {:optional true} [:vector :string]]
-                            [:allow-files {:optional true} [:vector :string]]]]
+                            [:forbid-ns {:optional true} non-blanks]
+                            [:forbid-files {:optional true} non-blanks]
+                            [:allow-ns {:optional true} non-blanks]
+                            [:allow-files {:optional true} non-blanks]]]
          [:module-encapsulation [:map (mp {:description "Deterministic check enforcing vertical-slice / module boundaries."})
                                  [:type [:= :module-encapsulation]]
-                                 [:module-pattern :string]
-                                 [:public {:optional true} [:vector :string]]
+                                 [:module-pattern non-blank]
+                                 [:public {:optional true} non-blanks]
                                  [:allow-facade {:optional true} :boolean]
                                  [:allow-same-module {:optional true} :boolean]
-                                 [:allow-from {:optional true} [:vector :string]]
-                                 [:allow-ns {:optional true} [:vector :string]]]]
+                                 [:allow-from {:optional true} non-blanks]
+                                 [:allow-ns {:optional true} non-blanks]]]
          [:forbid-var-usages [:map (mp {:description "Deterministic check forbidding calls/references to matching symbols."})
                               [:type [:= :forbid-var-usages]]
-                              [:forbid [:vector :string]]
-                              [:allow {:optional true} [:vector :string]]]]
+                              [:forbid non-empty-non-blanks]
+                              [:allow {:optional true} non-blanks]]]
          [:forbid-patterns [:map (mp {:description "Deterministic regex pattern check."})
                             [:type [:= :forbid-patterns]]
-                            [:forbid [:vector :string]]
-                            [:allow {:optional true} [:vector :string]]]]]
+                            [:forbid non-empty-non-blanks]
+                            [:allow {:optional true} non-blanks]]]]
         plugin-config-schema
         [:map-of {:decode/json keywordize-keys-deep
                   :json-schema {:type "object" :additionalProperties true}}
-         :keyword :any]]
+         :keyword :any]
+        score-pred-map
+        [:map (mp {:json-schema/minProperties 1})
+         [:score {:optional true} "ComparisonPred"]
+         [:confidence {:optional true} "ComparisonPred"]]
+        policy-map
+        [:map (mp {:description "Custom policy router with optional configuration."})
+         [:router "QualifiedSymbol"]
+         [:config {:optional true} plugin-config-schema]]]
     {"CompareOp"
      [:enum :>= :> :<= :< := :!=]
 
      "ComparisonPred"
-     [:tuple "CompareOp" number?]
+     (if strict?
+       [:tuple "CompareOp" number?]
+       [:vector :keyword])
 
      "QualifiedSymbol"
      [:qualified-symbol {:decode/json decode-qualified-symbol
                          :json-schema {:type "string"
-                                       :pattern "^[^/\\s]+/[^/\\s]+$"
+                                       :pattern qualified-symbol-pattern
                                        :description "Clojure namespace-qualified symbol (e.g. my.ns/fn-name)."}}]
 
      "ScorePred"
-     [:or
-      "ComparisonPred"
-      [:map (mp)
-       [:score {:optional true} "ComparisonPred"]
-       [:confidence {:optional true} "ComparisonPred"]]]
+     (if strict?
+       [:or "ComparisonPred" score-pred-map]
+       (by-shape {:array "ComparisonPred" :object score-pred-map}))
 
      "ChoicePred"
-     [:map (mp)
-      [:is {:optional true} :keyword]
-      [:not {:optional true} :keyword]
-      [:in {:optional true} [:set :keyword]]
+     [:map (mp {:json-schema/minProperties 1})
+      [:is {:optional true} identifier]
+      [:not {:optional true} identifier]
+      [:in {:optional true} [:set {:min 1} identifier]]
       [:p {:optional true} "ComparisonPred"]
       [:confidence {:optional true} "ComparisonPred"]]
 
      "VerdictExpr"
-     [:or
-      [:tuple [:= :not] [:ref "VerdictExpr"]]
-      [:and {:json-schema {:type "array"
-                           :prefixItems [{:const "and"}]
-                           :items {:$ref "#/definitions/VerdictExpr"}
-                           :minItems 2}}
-       vector?
-       [:cat [:= :and] [:+ [:schema [:ref "VerdictExpr"]]]]]
-      [:and {:json-schema {:type "array"
-                           :prefixItems [{:const "or"}]
-                           :items {:$ref "#/definitions/VerdictExpr"}
-                           :minItems 2}}
-       vector?
-       [:cat [:= :or] [:+ [:schema [:ref "VerdictExpr"]]]]]
-      [:tuple "CompareOp" :keyword number?]
-      [:tuple [:= :choice] :keyword "ChoicePred"]
-      [:tuple [:= :score] :keyword "ScorePred"]]
+     (if strict?
+       [:or
+        [:tuple [:= :not] [:ref "VerdictExpr"]]
+        [:and {:json-schema {:type "array"
+                             :prefixItems [{:const "and"}]
+                             :items {:$ref "#/$defs/VerdictExpr"}
+                             :minItems 2}}
+         vector?
+         [:cat [:= :and] [:+ [:schema [:ref "VerdictExpr"]]]]]
+        [:and {:json-schema {:type "array"
+                             :prefixItems [{:const "or"}]
+                             :items {:$ref "#/$defs/VerdictExpr"}
+                             :minItems 2}}
+         vector?
+         [:cat [:= :or] [:+ [:schema [:ref "VerdictExpr"]]]]]
+        [:tuple "CompareOp" identifier number?]
+        [:tuple [:= :choice] identifier "ChoicePred"]
+        [:tuple [:= :score] identifier "ScorePred"]]
+       ;; Every string in a verdict expression is an operator or an identifier, every
+       ;; nested array is another expression or a comparison, and every object is a
+       ;; choice/score predicate, so decoding needs neither the operator nor the arity.
+       [:vector (by-shape {:string :keyword
+                           :array  [:ref "VerdictExpr"]
+                           :object [:map
+                                    [:is {:optional true} :keyword]
+                                    [:not {:optional true} :keyword]
+                                    [:in {:optional true} [:set :keyword]]
+                                    [:p {:optional true} "ComparisonPred"]
+                                    [:score {:optional true} "ComparisonPred"]
+                                    [:confidence {:optional true} "ComparisonPred"]]})])
 
      "ContextSpec"
      context-spec-schema
@@ -207,38 +280,36 @@
      "Graph"
      [:map (mp {:description "Transitive require/call-graph specification for hybrid rules."})
       [:edges {:optional true} graph-edges-schema]
-      [:leaves {:optional true} [:vector :string]]
+      [:leaves {:optional true} non-empty-non-blanks]
       [:include-self {:optional true} :boolean]
-      [:max-depth {:optional true} :int]
+      [:max-depth {:optional true} [:int {:min 1}]]
       [:propagate {:optional true} graph-propagate-schema]]
 
      "DeterministicRule"
      [:map (mp {:description "Deterministic static check rule (no decision-model calls)."})
-      [:id :keyword]
-      [:files [:vector :string]]
+      [:id identifier]
+      [:files non-empty-non-blanks]
       [:scope {:optional true} scope-schema]
       [:severity {:optional true} severity-schema]
-      [:calls {:optional true} [:vector :string]]
-      [:names {:optional true} [:vector :string]]
+      [:calls {:optional true} non-empty-non-blanks]
+      [:names {:optional true} non-empty-non-blanks]
       [:check "Check"]
-      [:message {:optional true} :string]]
+      [:message {:optional true} non-blank]]
 
      "SemanticRule"
      [:map (mp {:description "Semantic or hybrid graph rule evaluated with typed decision-model questions."})
-      [:id :keyword]
-      [:files [:vector :string]]
+      [:id identifier]
+      [:files non-empty-non-blanks]
       [:scope {:optional true} scope-schema]
-      [:calls {:optional true} [:vector :string]]
-      [:names {:optional true} [:vector :string]]
-      [:context {:optional true} [:or
-                                  [:vector :keyword]
-                                  [:map-of :keyword [:or :keyword "ContextSpec"]]]]
+      [:calls {:optional true} non-empty-non-blanks]
+      [:names {:optional true} non-empty-non-blanks]
+      [:context {:optional true} rule-context-schema]
       [:graph {:optional true} "Graph"]
-      [:questions [:map-of :keyword "Question"]]
+      [:questions [:map-of (assoc identifier-keys :min 1) identifier "Question"]]
       [:verdict {:optional true} [:map (mp)
                                   [:warn {:optional true} "VerdictExpr"]
                                   [:fail {:optional true} "VerdictExpr"]]]
-      [:message {:optional true} :string]]
+      [:message {:optional true} non-blank]]
 
      "Rule"
      [:multi {:dispatch dispatch-rule-kind}
@@ -261,36 +332,31 @@
      "Cache"
      [:map (mp {:description "Disk evaluation cache settings."})
       [:enabled {:optional true} :boolean]
-      [:dir {:optional true} :string]]
+      [:dir {:optional true} non-blank]]
 
      "Plugin"
      [:map (mp {:description "Custom Pavlov bthread plugin."})
-      [:id :keyword]
+      [:id identifier]
       [:bthread "QualifiedSymbol"]
       [:await {:optional true} :boolean]
-      [:capabilities {:optional true} [:set :keyword]]
+      [:capabilities {:optional true} [:set identifier]]
       [:config {:optional true} plugin-config-schema]]
 
      "Policy"
-     [:or
-      "QualifiedSymbol"
-      [:map (mp {:description "Custom policy router with optional configuration."})
-       [:router "QualifiedSymbol"]
-       [:config {:optional true} plugin-config-schema]]]
+     (if strict?
+       [:or "QualifiedSymbol" policy-map]
+       (by-shape {:string "QualifiedSymbol" :object policy-map}))
 
      "Config"
      [:map (mp {:title "Solon Configuration"
                 :description "Declarative Solon codebase policy configuration (solon.json / solon.edn)."})
       [:$schema {:optional true
-                 :description "Optional JSON Schema URI for editor validation."} :string]
-      [:ignore {:optional true} [:vector :string]]
+                 :description "Optional JSON Schema URI for editor validation."} non-blank]
+      [:ignore {:optional true} non-blanks]
       [:provider {:optional true} "Provider"]
       [:cache {:optional true} "Cache"]
-      [:catalogs {:optional true}
-       (if strict?
-         [:map-of :keyword [:map-of :keyword :string]]
-         [:map-of :keyword [:map-of :keyword :any]])]
-      [:contexts {:optional true} [:map-of :keyword "ContextSpec"]]
+      [:catalogs {:optional true} [:map-of identifier-keys identifier options-map-schema]]
+      [:contexts {:optional true} [:map-of identifier-keys identifier "ContextSpec"]]
       [:plugins {:optional true} [:vector "Plugin"]]
       [:policy {:optional true} "Policy"]
       [:rules {:optional true} [:vector "Rule"]]]}))
@@ -366,7 +432,9 @@
 (defn json-schema
   "Generate a JSON Schema map (Draft 2020-12) for solon.json."
   []
-  (-> (json-schema/transform strict-schema)
+  (-> (json-schema/transform strict-schema {::json-schema/definitions-path "#/$defs/"})
+      ;; :definitions-path only rewrites refs; Draft 2020-12 also renames the container.
+      (set/rename-keys {:definitions :$defs})
       (assoc :$schema "https://json-schema.org/draft/2020-12/schema")
       normalize-json-schema-values))
 

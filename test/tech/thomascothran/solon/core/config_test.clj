@@ -637,13 +637,13 @@
         js-str (config/json-schema-string)
         parsed (json/read-str js-str :key-fn identity)]
     (is (= "https://json-schema.org/draft/2020-12/schema" (:$schema js-map)))
-    (is (= "#/definitions/Config" (:$ref js-map)))
+    (is (= "#/$defs/Config" (:$ref js-map)))
     (is (= js-str (config/json-schema-string)) "JSON Schema serialization is deterministic")
     (is (= "https://json-schema.org/draft/2020-12/schema" (get parsed "$schema")))
-    (is (= "string" (get-in parsed ["definitions" "Config" "properties" "$schema" "type"])))
-    (is (false? (get-in parsed ["definitions" "Cache" "additionalProperties"])))
-    (is (some #{"solon/mock"} (get-in parsed ["definitions" "Provider" "properties" "type" "enum"])))
-    (is (= ["dir" "enabled"] (vec (sort (keys (get-in parsed ["definitions" "Cache" "properties"])))))
+    (is (= "string" (get-in parsed ["$defs" "Config" "properties" "$schema" "type"])))
+    (is (false? (get-in parsed ["$defs" "Cache" "additionalProperties"])))
+    (is (some #{"solon/mock"} (get-in parsed ["$defs" "Provider" "properties" "type" "enum"])))
+    (is (= ["dir" "enabled"] (vec (sort (keys (get-in parsed ["$defs" "Cache" "properties"])))))
         "Cache schema properties are dir and enabled")
     (is (not (clojure.string/includes? js-str "\\/"))
         "JSON Schema serialization does not escape forward slashes (identical in bb and clj)")
@@ -732,3 +732,105 @@
         (is (= :solon/invalid-config (:type (ex-data ex-json))))
         (is (some? ex-edn) (str "Expected invalid-config EDN for provider " (pr-str bad-prov)))
         (is (= :solon/invalid-config (:type (ex-data ex-edn))))))))
+
+(defn- json-config-errors
+  "Return the :errors reported for JSON config data (or a raw JSON string), or nil
+   when it is accepted."
+  [data]
+  (try
+    (config/parse-json-string (if (string? data) data (json/write-str data)))
+    nil
+    (catch clojure.lang.ExceptionInfo e
+      (is (= :solon/invalid-config (:type (ex-data e))))
+      (:errors (ex-data e)))))
+
+(defn- semantic-rule
+  [overrides]
+  {"rules" [(merge {"id" "r" "files" ["src/**"]
+                    "questions" {"q" {"type" "noul" "ask" "Q?" "fail" [">=" 0.8]}
+                                 "s" {"type" "score" "ask" "S?" "levels" ["a" "b"]}
+                                 "c" {"type" "choice" "ask" "C?" "options" ["a" "b"]}}}
+                   overrides)]})
+
+(def ^:private check-rule
+  {"id" "r" "files" ["src/**"] "check" {"type" "forbid-patterns" "forbid" ["x"]}})
+
+(deftest json-decoding-reports-errors-about-what-was-written-test
+  (testing "Malformed verdict expressions are neither nil-padded nor rolled back"
+    (doseq [[expr expected]
+            {["and"]          "Rule #0 (:r) :verdict :fail :and requires at least 1 sub-expression"
+             ["not"]          "Rule #0 (:r) :verdict :fail :not expects exactly 1 sub-expression"
+             []               "Rule #0 (:r) :verdict :fail cannot be empty"
+             ["bogus" "q"]    "Rule #0 (:r) :verdict :fail has unknown operator :bogus"
+             [">=" "q"]       "Rule #0 (:r) :verdict :fail comparison expects [op :question-id number]"
+             ["or" [">=" "q" 0.5] ["not"]]
+             "Rule #0 (:r) :verdict :fail -> :or :not expects exactly 1 sub-expression"
+             ["choice" "c" {"is" "a" "p" [">=" "nan"]}]
+             "Rule #0 (:r) :verdict :fail :p must be a comparison vector like [:>= 0.80]"
+             ["score" "s" {"score" [">=" "nan"]}]
+             "Rule #0 (:r) :verdict :fail :score must be a comparison vector like [:< 3.5]"}]
+      (is (= [expected] (json-config-errors (semantic-rule {"verdict" {"fail" expr}})))
+          (pr-str expr))))
+
+  (testing "An invalid nested value does not turn its siblings into unknown string keys"
+    (is (= [":policy :config must be a map"]
+           (json-config-errors {"policy" {"router" "my.ns/r" "config" "nope"} "rules" [check-rule]})))
+    (is (= [":policy :router must be a qualified symbol (e.g. my.ns/route-policy) or function"]
+           (json-config-errors {"policy" {"router" "unqualified" "config" {"a" 1}} "rules" [check-rule]})))
+    (is (= ["Rule #0 (:r) :context :doc :file must be a safe repo-relative path string (got 123)"]
+           (json-config-errors (semantic-rule {"context" {"doc" {"file" 123}}}))))
+    (is (= ["Rule :r question :s :fail :score must be a comparison vector like [:< 3.5]"]
+           (json-config-errors
+            (semantic-rule {"questions" {"s" {"type" "score" "ask" "S?" "levels" ["a" "b"]
+                                              "fail" {"score" [">=" "oops"]}}}}))))
+    (is (= ["Rule :r question :q :fail must be a comparison vector like [:>= 0.80]"]
+           (json-config-errors
+            (semantic-rule {"questions" {"q" {"type" "noul" "ask" "Q?" "fail" []}}}))))))
+
+(deftest json-content-after-root-test
+  (let [valid (json/write-str {"rules" [(assoc check-rule "message" "tricky \" } ] \\ text")]})]
+    (testing "Surrounding whitespace and brackets inside strings are accepted"
+      (is (nil? (json-config-errors valid)))
+      (is (nil? (json-config-errors (str "\n " valid " \r\n\t")))))
+    (testing "Any other content after the root value fails closed"
+      (doseq [junk ["GARBAGE" " {}" "}" " ]" "," " null" "\n// comment"]]
+        (is (= ["Unexpected content after the root JSON value"]
+               (json-config-errors (str valid junk)))
+            (pr-str junk))))))
+
+(deftest blank-identifiers-fail-closed-test
+  (doseq [blank ["" "  "]
+          [label data]
+          {"rule id"        {"rules" [(assoc check-rule "id" blank)]}
+           "semantic id"    (semantic-rule {"id" blank})
+           "question id"    (semantic-rule {"questions" {blank {"type" "noul" "ask" "Q?" "fail" [">=" 0.8]}}})
+           "context id"     {"contexts" {blank {"text" "hi"}} "rules" [check-rule]}
+           "context alias"  (semantic-rule {"context" {blank {"text" "hi"}}})
+           "context file"   {"contexts" {"d" {"files" {blank "docs/a.md"}}} "rules" [check-rule]}
+           "catalog id"     {"catalogs" {blank {"a" "A" "b" "B"}} "rules" [check-rule]}
+           "plugin id"      {"plugins" [{"id" blank "bthread" "my.ns/p"}]}
+           "capability"     {"plugins" [{"id" "p" "bthread" "my.ns/p" "capabilities" [blank]}]}}]
+    (is (seq (json-config-errors data)) (str label " " (pr-str blank))))
+  (testing "EDN configs are held to the same rule"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-blank keyword :id"
+                          (config/resolve-config
+                           {:rules [{:id (keyword "") :files ["src/**"]
+                                     :check {:type :forbid-patterns :forbid ["x"]}}]})))))
+
+(deftest qualified-symbol-whitespace-test
+  (is (seq (json-config-errors {"policy" " my.ns/r " "rules" [check-rule]}))
+      "Whitespace is rejected at runtime, as the exported schema pattern does"))
+
+(deftest json-schema-constraints-test
+  (let [defs (get (json/read-str (config/json-schema-string) :key-fn identity) "$defs")
+        prop (fn [d & ks] (get-in defs (into [d "properties"] ks)))]
+    (is (not (clojure.string/includes? (config/json-schema-string) "#/definitions/")))
+    (is (= {"type" "string" "minLength" 1 "pattern" "\\S"} (prop "DeterministicRule" "id")))
+    (is (= 1 (prop "SemanticRule" "files" "minItems")))
+    (is (= 1 (prop "SemanticRule" "questions" "minProperties")))
+    (is (= {"minLength" 1 "pattern" "\\S"} (prop "SemanticRule" "questions" "propertyNames")))
+    (is (= 1 (prop "Graph" "max-depth" "minimum")))
+    (is (= 1 (get-in defs ["ChoicePred" "minProperties"])))
+    (is (= 1 (prop "ChoicePred" "in" "minItems")))
+    (is (= [2 255] ((juxt #(get % "minProperties") #(get % "maxProperties"))
+                    (prop "Config" "catalogs" "additionalProperties"))))))

@@ -67,6 +67,12 @@
                        :root root-dir
                        :candidates [json-path edn-path]})))))
 
+(defn- throw-invalid-config-arg!
+  [message value]
+  (throw (ex-info (str message " (got " (pr-str value) ")")
+                  {:type :solon/invalid-config
+                   :config value})))
+
 (defn load-config
   "Load, validate, and resolve solon.json or solon.edn from PATH or {:root :config}.
    When an explicit path is given, dispatches by extension (.json or .edn).
@@ -76,9 +82,14 @@
   (let [explicit-path (cond
                         (string? path-or-opts) path-or-opts
                         (map? path-or-opts)    (:config path-or-opts)
-                        :else nil)
+                        (nil? path-or-opts)    nil
+                        :else (throw-invalid-config-arg!
+                               "load-config expects a path string or an options map"
+                               path-or-opts))
         config-path (if (some? explicit-path)
                       (do
+                        (when-not (string? explicit-path)
+                          (throw-invalid-config-arg! ":config must be a path string" explicit-path))
                         (when-not (fs/regular-file? explicit-path)
                           (throw (ex-info (str "Config file not found: " explicit-path)
                                           {:type :solon/invalid-config
@@ -413,7 +424,9 @@
      (let [resolved (cond
                       (map? config) (config/resolve-config config)
                       (string? config) (load-config config)
-                      :else (load-config {:root root}))
+                      (nil? config) (load-config {:root root})
+                      :else (throw-invalid-config-arg!
+                             ":config must be a config map, a path string, or nil" config))
            resolved-plugins (resolve-plugins! (:plugins resolved) plugins)
            {eff-policy-fn :policy-fn eff-policy-cfg :policy-config}
            (resolve-policy! resolved policy-fn policy-config)

@@ -67,7 +67,7 @@ lsc-alpha universal
 Solon accepts configuration in either **JSON** (`solon.json`) or **EDN** (`solon.edn`). Both formats resolve to the exact same canonical Clojure config map before entering the engine:
 
 - **Discovery:** When `--config` / `:config` is omitted, `api/load-config` checks `<root>/solon.json` and `<root>/solon.edn`. If both exist (or neither exists), loading fails closed with `:solon/invalid-config` (exit code `2`). Explicit paths dispatch by extension (`.json` or `.edn`).
-- **Selective Malli JSON decoding:** JSON files are parsed with `:key-fn identity` and decoded through `core.config.schema/decode-json-config` so known config maps and identifier maps decode to keywords/sets/qualified symbols, `:provider :headers` and `:provider :extra-body` preserve exact string keys, `:plugins[].config` and `:policy :config` recursively keywordize, and an optional top-level `"$schema"` string is validated and stripped.
+- **Selective Malli JSON decoding:** JSON files are parsed with `:key-fn identity` and decoded through `core.config.schema/decode-json-config` so known config maps and identifier maps decode to keywords/sets/qualified symbols, `:provider :headers` and `:provider :extra-body` preserve exact string keys, `:plugins[].config` and `:policy :config` recursively keywordize, and an optional top-level `"$schema"` string is validated and stripped. Decoding dispatches on JSON shape, never on validity, so a malformed value reaches `resolve-config` as written and is reported accurately. Content after the root JSON object is rejected.
 - **JSON Schema export:** The same Malli registry produces a deterministic Draft 2020-12 JSON Schema via `config/json-schema`, `config/json-schema-string`, `bb schema`, and `--print-schema`.
 
 ```lsc
@@ -245,7 +245,7 @@ lsc-alpha universal
 
 ### Reusable Catalogs
 
-Shared option maps (such as top-level domain or vertical-slice catalogs) are definable once in `solon.edn` and referenced by name from `:choice` questions (e.g., referencing a shared `:domains` catalog instead of repeating option descriptions across every placement rule).
+Shared option maps (such as top-level domain or vertical-slice catalogs) are definable once in `solon.json` / `solon.edn` and referenced by name from `:choice` questions (e.g., referencing a shared `:domains` catalog instead of repeating option descriptions across every placement rule).
 
 ### Structured State & External Contexts (`:contexts` / Rule `:context`)
 
@@ -366,7 +366,7 @@ lsc-alpha universal
 
 ### Custom Pavlov Plugin & Policy Router Seam
 
-Custom Pavlov bthread plugins registered in `solon.edn` (`:plugins`) or programmatically (`:plugins`) run directly inside Solon's bprogram alongside declarative units. Plugins may observe events, contribute findings/errors (`:solon/finding`, `:solon/error`, or awaited `:solon/plugin-completed`), or short-circuit declarative units (by blocking `:solon/cache-lookup`/`:solon/evaluate-model` and requesting `:solon/unit-skipped`). Custom policy routers (`:policy` / `:policy-fn`) receive settled findings and errors on `:solon/route-policy` and fail closed on exceptions.
+Custom Pavlov bthread plugins registered in `solon.json` / `solon.edn` (`:plugins`) or programmatically (`:plugins`) run directly inside Solon's bprogram alongside declarative units. Plugins may observe events, contribute findings/errors (`:solon/finding`, `:solon/error`, or awaited `:solon/plugin-completed`), or short-circuit declarative units (by blocking `:solon/cache-lookup`/`:solon/evaluate-model` and requesting `:solon/unit-skipped`). Custom policy routers (`:policy` / `:policy-fn`) receive settled findings and errors on `:solon/route-policy` and fail closed on exceptions.
 
 ```lsc
 lsc-alpha universal

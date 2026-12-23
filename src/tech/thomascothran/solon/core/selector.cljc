@@ -135,7 +135,7 @@
 
 (defn ignored?
   "Return true if relative path is ignored by the ordered ignore patterns
-   (e.g. .gitignore lines followed by solon.edn :ignore patterns)."
+   (e.g. .gitignore lines followed by config :ignore patterns)."
   [ignore-patterns path]
   (matches? ignore-patterns path {:directory-prefix? true}))
 

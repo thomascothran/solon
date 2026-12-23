@@ -1,5 +1,5 @@
 (ns tech.thomascothran.solon.core.engine.declarative-unit
-  "Compiles declarative solon.edn rules into per-(rule, target) Pavlov bthreads.
+  "Compiles declarative config rules into per-(rule, target) Pavlov bthreads.
 
    What it does:
      Matches declarative rules (file globs, scope, typed questions, and verdict

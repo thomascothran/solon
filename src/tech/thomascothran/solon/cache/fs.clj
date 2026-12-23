@@ -10,7 +10,7 @@
    Why gates (:warn / :fail / :message) are intentionally excluded from the key:
      Decision models return calibrated probabilities independent of Solon's
      deterministic threshold gates. Tweaking a :warn or :fail threshold in
-     solon.edn therefore hits the disk cache and re-evaluates gates instantly
+     the config therefore hits the disk cache and re-evaluates gates instantly
      with zero model API calls, while changing code, file path, question text,
      options/levels, or model version invalidates the key automatically.
 

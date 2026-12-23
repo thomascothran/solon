@@ -1043,3 +1043,14 @@
       (finally
         (fs/delete-tree tmp)))))
 
+
+(deftest invalid-config-argument-types-fail-closed-test
+  (testing "A :config that is not a map, path string, or nil never falls back to discovery"
+    (doseq [bad [:solon.edn 42 false ["solon.edn"] (fs/path example-root "solon.edn")]
+            [label f] {"check!"          #(api/check! {:root example-root :config bad :dry-run? true})
+                       "load-config opt" #(api/load-config {:root example-root :config bad})
+                       "load-config arg" #(api/load-config bad)}]
+      (let [ex (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :solon/invalid-config (:type (ex-data ex))) (str label " " (pr-str bad))))))
+  (testing "nil still discovers the config under :root"
+    (is (seq (:rules (api/load-config {:root example-root :config nil}))))))

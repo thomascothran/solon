@@ -1,7 +1,7 @@
 (ns tech.thomascothran.solon.host.git
   "Git host adapter for Solon: resolves affected non-deleted files for a commit,
    diff range, base branch, working tree, or staged index, filters them by --root,
-   .gitignore, and solon.edn :ignore, and reads file contents from the appropriate
+   .gitignore, and config :ignore, and reads file contents from the appropriate
    Git object, Git index, or working tree.
 
    Fails closed with {:type :solon/git-error} on invalid repositories, refs, or
@@ -645,7 +645,7 @@
 
 (defn extract-git-file-facts
   "Resolve affected non-deleted files for a validated Git scope, filter them by
-   --root, .gitignore, and solon.edn :ignore, compute hunk-level :changed-lines,
+   --root, .gitignore, and config :ignore, compute hunk-level :changed-lines,
    and read their contents (plus any declared :context-specs and, when
    :load-graph-context? is true, all surrounding Clojure files from the same
    Git snapshot) from the target Git object, Git index, or working tree.
