@@ -2,8 +2,10 @@
   "Evaluation-cache Pavlov bthreads (:solon/cache-lookup and :solon/cache-store).
 
    What is cached:
-     The calibrated probability answers returned by a decision model for a
-     specific evaluation unit (rule, target, and code content).
+     The calibrated probability answer to each individual question about a
+     specific decision-model state. Entries are per question, so editing one
+     question leaves its siblings cached, and a miss reports the answers it did
+     find under :answers so only the remaining questions are asked.
 
    Why it matters:
      Decision-model API calls are the slow, paid, networked step in Solon, and
@@ -24,7 +26,28 @@
    the event seam open for tests and model checking; persistent content-hash
    storage plugs into these same events."
   (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.engine.single-bid :as single-bid]))
+
+(defn lookup-response
+  "Build the addressed reply to a lookup for RULE given CACHED {q-id answer}:
+   a hit when every question is answered, else a miss carrying any partial
+   :answers."
+  [unit-id rule cached]
+  (let [q-ids (keys (:questions rule))]
+    (if (and (seq q-ids) (every? #(contains? cached %) q-ids))
+      {:type [:solon/cache-hit unit-id] :unit-id unit-id :answers cached}
+      (cond-> {:type [:solon/cache-miss unit-id] :unit-id unit-id}
+        (seq cached) (assoc :answers cached)))))
+
+(defn- question-keys
+  "Return {q-id cache-key} for a lookup or store event, or nil when its input is
+   invalid (the budget check then fails the unit closed)."
+  [{:keys [rule] :as event}]
+  (try
+    (let [{:keys [state questions]} (decisions/build-input event)]
+      (update-vals questions (fn [q] [(:model rule) state q])))
+    (catch #?(:clj Exception :cljs :default) _ nil)))
 
 (defn make-lookup-bthread
   "Handle :solon/cache-lookup against an in-memory cache atom, replying with
@@ -34,17 +57,16 @@
    [{:wait-on #{:solon/cache-lookup}}
     (fn [{:keys [event state]}]
       (let [{:keys [mem-atom replies]} state
-            uid (:unit-id event)
-            cached (get @mem-atom [uid (:state event) (:context event)])]
+            entries @mem-atom
+            cached (into {}
+                         (keep (fn [[q-id k]]
+                                 (when-let [answer (get entries k)]
+                                   [q-id answer])))
+                         (question-keys event))]
         {:bid {:wait-on #{:solon/cache-lookup}
                :bthreads {[::lookup-resp replies]
                           (single-bid/make-single-bid-bthread
-                           (if cached
-                             {:request #{{:type [:solon/cache-hit uid]
-                                          :unit-id uid
-                                          :answers cached}}}
-                             {:request #{{:type [:solon/cache-miss uid]
-                                          :unit-id uid}}}))}}
+                           {:request #{(lookup-response (:unit-id event) (:rule event) cached)}})}}
          :state (update state :replies inc)
          :next-step :current}))]
    {:initial-state {:mem-atom mem-atom
@@ -56,7 +78,11 @@
   (b/scenario
    [{:wait-on #{:solon/cache-store}}
     (fn [{:keys [event] {:keys [mem-atom]} :state}]
-      (swap! mem-atom assoc [(:unit-id event) (:state event) (:context event)] (:answers event))
+      (swap! mem-atom into
+             (keep (fn [[q-id k]]
+                     (when-let [answer (get (:answers event) q-id)]
+                       [k answer])))
+             (question-keys event))
       {:bid {:wait-on #{:solon/cache-store}}
        :next-step :current})]
    {:initial-state {:mem-atom mem-atom}}))

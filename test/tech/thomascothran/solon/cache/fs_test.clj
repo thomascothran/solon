@@ -23,6 +23,13 @@
       :rules
       first))
 
+(defn- only-key
+  "The cache key of a single-question rule's question."
+  [req]
+  (let [ks (vals (cache-fs/question-keys req))]
+    (assert (= 1 (count ks)))
+    (first ks)))
+
 (deftest cache-key-invalidation-semantics-test
   (let [base-rule (make-rule)
         base-req {:rule base-rule
@@ -30,27 +37,27 @@
                   :state "(ns a)"
                   :provider :openrouter-decisions
                   :model "typesafe/jev-1.14"}
-        base-key (cache-fs/cache-key base-req)]
+        base-key (only-key base-req)]
 
     (testing "key is deterministic 64-char hex SHA-256"
       (is (= 64 (count base-key)))
-      (is (= base-key (cache-fs/cache-key base-req))))
+      (is (= base-key (only-key base-req))))
 
     (testing "changing only :warn / :fail / :message gates preserves cache key"
       (let [tweaked-rule (make-rule :warn [:>= 0.65] :fail [:>= 0.90] :message "Updated message")]
-        (is (= base-key (cache-fs/cache-key (assoc base-req :rule tweaked-rule))))))
+        (is (= base-key (only-key (assoc base-req :rule tweaked-rule))))))
 
     (testing "changing code content, path, context, question ask, provider, or model invalidates key"
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :state "(ns a) (def x 1)"))))
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :target {:path "src/b.clj" :scope :file}))))
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :context {:domains "# v1"}))))
-      (is (not= (cache-fs/cache-key (assoc base-req :context {:domains "# v1"}))
-                (cache-fs/cache-key (assoc base-req :context {:domains "# v2"}))))
-      (is (= (cache-fs/cache-key (assoc base-req :context {:a "1" :b "2"}))
-             (cache-fs/cache-key (assoc base-req :context {:b "2" :a "1"}))))
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :rule (make-rule :ask "Different question?")))))
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :provider :typesafe-decisions))))
-      (is (not= base-key (cache-fs/cache-key (assoc base-req :model "typesafe/jev-1.15")))))))
+      (is (not= base-key (only-key (assoc base-req :state "(ns a) (def x 1)"))))
+      (is (not= base-key (only-key (assoc base-req :target {:path "src/b.clj" :scope :file}))))
+      (is (not= base-key (only-key (assoc base-req :context {:domains "# v1"}))))
+      (is (not= (only-key (assoc base-req :context {:domains "# v1"}))
+                (only-key (assoc base-req :context {:domains "# v2"}))))
+      (is (= (only-key (assoc base-req :context {:a "1" :b "2"}))
+             (only-key (assoc base-req :context {:b "2" :a "1"}))))
+      (is (not= base-key (only-key (assoc base-req :rule (make-rule :ask "Different question?")))))
+      (is (not= base-key (only-key (assoc base-req :provider :typesafe-decisions))))
+      (is (not= base-key (only-key (assoc base-req :model "typesafe/jev-1.15")))))))
 
 (deftest fs-cache-engine-integration-and-corruption-resilience-test
   (let [tmp-dir (str (fs/create-temp-dir {:prefix "solon-fs-cache-"}))]
@@ -117,7 +124,7 @@
             (is (= 5 (count @calls)))))
 
         (testing "corrupt cache file falls back cleanly to cache miss and heals on rewrite"
-          (let [k (cache-fs/cache-key {:rule (first (:rules cfg-v1))
+          (let [k (only-key {:rule (first (:rules cfg-v1))
                                        :target {:path "src/a.clj" :scope :file}
                                        :state "(ns a)"
                                        :provider :solon/mock
@@ -138,7 +145,7 @@
     (let [rule {:id :purity
                 :scope :public-fn
                 :questions {:impure? {:type :noul :ask "Is this impure?"}}}
-          k1 (cache-fs/cache-key
+          k1 (only-key
               {:rule rule
                :target {:path "src/app/ledger.clj"
                         :scope :public-fn
@@ -149,7 +156,7 @@
                :state "(defn post-entry [ledger entry] entry)"
                :provider :solon/mock
                :model "mock/v1"})
-          k2 (cache-fs/cache-key
+          k2 (only-key
               {:rule rule
                :target {:path "src/app/ledger.clj"
                         :scope :public-fn
@@ -160,7 +167,7 @@
                :state "(defn post-entry [ledger entry] entry)"
                :provider :solon/mock
                :model "mock/v1"})
-          k3 (cache-fs/cache-key
+          k3 (only-key
               {:rule rule
                :target {:path "src/app/ledger.clj"
                         :scope :public-fn

@@ -1,84 +1,120 @@
 # Solon TODO
 
-Remaining planned work beyond the shipped file-, symbol-, and graph-scoped engine (declarative `solon.edn` config, `:catalogs`, external `:contexts`, gitignore selectors, `:file`/`:public-fn`/`:fn`/`:docstring` scopes, `clj-kondo` + `edamame` Clojure extractor, deterministic rules (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`), hybrid transitive require/call-graph rules, `:noul`/`:score`/`:choice` + tiered confidence gating + compound `:verdict`, modular Pavlov engine with custom bthread `:plugins` and custom `:policy` routers, `pavlov-ai` integration, line-shift-stable SHA-256 disk cache, hunk-filtered and graph-context-aware Git commit/diff/PR/working/staged scoping, terminal/Markdown/EDN/JSON reporters with `file:line:col (symbol)` locations and dependency traces, CLI, `api.clj` (`check!` + `evaluate!`), `deps.edn`, `devenv`, and `tools.build` Clojars deploy).
-
-## Settled Decisions
-
-- **Root namespace:** `tech.thomascothran.solon.*`
-- **Provider abstraction:** Powered by `tech.thomascothran/pavlov-ai` (`ai/make-handler` + `pavlov.io/make-subscriber!`) with Malli-validated answers and Cognitect anomalies, supporting `:openrouter-decisions`, `:typesafe-decisions`, and `:solon/mock` (plus `--dry-run`) through one uniform non-blocking event seam.
-- **Reusable catalogs:** Dedicated `:catalogs` map in `solon.edn` (e.g., `:catalogs {:domains {...}}`), referenced from `:choice` questions via `:options :domains`.
-- **CLI exit codes:** `0` for `:pass` and `:warn` (`--strict` promotes `:warn` to `1`), `1` for `:fail`, `2` for config, git, extractor, or runtime errors.
-- **Git scoping flags:** `--commit <ref>` (reads at `<ref>`), `--diff <A..B | A...B | ref>` (reads at right-hand ref for ranges, or working tree + untracked for a single ref), `--base <ref>` (committed PR diff `<ref>...HEAD`, composable with `--working` for branch + local WIP), `--working` (uncommitted changes vs `HEAD` + untracked), and `--staged` (staged index via `git cat-file blob :<path>`).
-- **Tiered confidence predicates:** `:noul` supports numeric thresholds, `:choice` supports `{:is :not :in :p :confidence}`, and `:score` supports both shorthand numeric vectors (`[:< 3.5]`) and map predicates (`{:score [:< 3.0] :confidence [:>= 0.80]}`) inline and inside compound `:verdict` expressions; `:fail` always takes precedence over `:warn`.
-- **Clojure extractor & symbol scopes:** Capability-driven extraction (`:file`-only configs never invoke `clj-kondo`); uses in-process `clj-kondo.core/run!` when on classpath or shells out to `clj-kondo` on `PATH` (honoring `.clj-kondo/config.edn` `:lint-as`), paired with `edamame` for exact AST/source/docstring locations, `.cljc` deduplication, and fail-closed parse errors (`:solon/parse-error`). Volatile `:location` is omitted from decision-model `:state` and SHA-256 cache keys so shifted line numbers preserve cache hits while findings report exact `file:line:col (symbol)`.
-- **Credentials:** Host-side resolution in `host/credentials.clj` checks only explicit `:api-key` and standard environment variables (`OPENROUTER_API_KEY` / `TYPESAFE_API_KEY`), never external agent auth files.
-- **Deterministic & hybrid transitive graph rules:** Pure deterministic checks (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`) run with zero model calls or API keys. Hybrid `:graph` rules (`:edges :require | :call`) classify each reachable leaf once through the standard cache/budget/model pipeline (suppressing raw leaf findings on non-root files) and propagate taint deterministically via BFS with concrete shortest-path `:trace` evidence.
-- **Git hunk filtering & graph context:** Git-scoped runs parse unified `-U0` diff hunks to filter symbol scopes (`:public-fn`, `:fn`, `:docstring`) to modified definitions, and automatically load surrounding Clojure files from the active Git snapshot whenever `:clojure/graph` capability is required.
-- **Custom Pavlov plugins & policy routers:** `:plugins` (guard or `:await? true` contributor bthreads) and `:policy` routers resolve qualified symbols via `requiring-resolve` (failing closed with exit `2`). Live per-unit bthreads are short-circuit-aware so plugins can skip units without model calls or hot-state leaks.
-- **Portability:** Pure `.cljc` core (no JVM-only APIs) behind thin Babashka/JVM host adapters so Squint JS remains viable later.
+Prioritized roadmap of features and improvements, ordered by implementation sequence.
 
 ---
 
-## Milestone 2 — Git Ref, Commit & Diff/PR Scoping (File-Level)
+## 1. Cross-Rule Request Coalescing & Per-Question Caching
 
-- [x] Implement `host/git.clj` — resolve affected non-deleted files (`--diff-filter=ACMR`, NUL-delimited `-z`) and read contents from the target Git object (`git cat-file blob <ref>:<path>`), Git index (`git cat-file blob :<path>`), or working tree (including untracked non-ignored files), mapping paths relative to `--root` and failing closed (`:solon/git-error`, exit `2`) on invalid repos/refs
-- [x] Wire Git scoping into `api.clj` (`:commit`, `:diff`, `:base`, `:working?`, `:staged?`) and `cli.clj` (`--commit`, `--diff`, `--base`, `--working`, `--staged`), rejecting invalid flag combinations with exit `2`
-- [x] Include active Git scope metadata in terminal, Markdown, EDN, and JSON reports (`core/report.cljc`)
-- [x] **Verify:** Temporary-repo integration tests covering `--commit` (including root commits), `--diff` (two-dot, three-dot, and single-ref working-tree), `--base`, `--base --working`, `--working` (with untracked files), `--staged`, renames/deletes, subdirectory `--root`, `.gitignore`/`:ignore` filtering, disk cache reuse, and fail-closed invalid-ref errors
+- [x] **Per-question cache granularity (`core/engine/cache.cljc`, `cache/fs.clj`):**
+  - Partition cache entries by `(provider, model, state-hash, question-spec-hash)` rather than per whole rule so adding or editing one question does not invalidate cached answers for unchanged sibling questions.
+  - Keep volatile `:location` (line/col) excluded from `:state` hashing so line-shift cache stability is preserved.
+- [x] **Cross-rule request coalescing (`core/engine/orchestrator.cljc`, `core/decisions.cljc`):**
+  - Group all cache-missed semantic questions across rules (and `:graph` leaves) that share the same normalized `:state` hash (same target + same resolved `:context` + same `:include-context` payload) into a single Decisions API call (chunking cleanly at the 256-question wire limit).
+  - Namespace wire question keys internally (e.g. by `[rule-id q-id]`), validate all responses fail-closed via Malli, fan answers back out to each rule's verdict/predicate evaluation, and write individual per-question cache entries.
+  - Enforce pre-flight fail-closed byte/char budgets on the coalesced payload (falling back or failing closed deterministically if a coalesced request would exceed transport limits).
+- [x] **Verify:**
+  - Unit, Pavlov model-checking, and disk-cache tests confirming: multiple rules targeting the same file/symbol + context emit 1 provider call; editing one question hits cache for unchanged sibling questions; mock responses, budgets, guard plugins (`:solon/unit-skipped`), and error isolation continue to work cleanly.
+- [x] **Never widen state to form a batch:** only rules whose `:state` and model are already identical share a call. Unrelated state lowers accuracy; unrelated questions do not.
 
----
+### Follow-ups
 
-## Milestone 3 — `:score` Confidence Gating & Predicate Ergonomics
-
-- [x] Extend `:score` question `:warn`/`:fail` predicates in `core/config.cljc` and `core/predicates.cljc` to accept map predicates with `:score` and `:confidence` (e.g., `{:score [:< 3.0] :confidence [:>= 0.80]}`) while keeping shorthand numeric vectors (`[:< 3.0]`) backwards-compatible
-- [x] Support `:score` map predicates inside compound `:verdict` expressions (`[:score :q-id {:score [:< 3.0] :confidence [:>= 0.80]}]`), matching `:choice` ergonomics
-- [x] **Verify:** Unit tests in `core/config_test.clj` and `core/predicates_test.clj` covering shorthand + map predicates, `:fail` precedence over `:warn`, compound `:verdict` confidence gating, and invalid predicate validation errors
-
----
-
-## Milestone 4 — Clojure Extractor, Fact Model & Symbol-Level Scopes
-
-- [x] Implement `core/facts.cljc` — normalized codebase fact schema and extractor capability declarations
-- [x] Implement `extractor/clojure.clj` using `clj-kondo` (namespace/require graph, var defs/usages, call graph, line/column locations) + `edamame` (exact AST & source slices, docstring locations, `(def f (fn ...))` detection)
-- [x] Support finer target scopes: `:public-fn`, `:fn`, and `:docstring`, surfacing exact `file:line:col` locations in findings and reports while omitting volatile line/col from cache keys
-- [x] **Verify:** Unit, Pavlov model-checking, cache-stability, extractor, and end-to-end fixture tests covering docstrings (present + missing), `:choice` vertical-slice placement, private vs. public vars, multi-arity functions, macros (`defmacro`, `defmulti`, custom `:lint-as`), `.cljc` reader conditionals, Git-scoped symbol evaluation, fail-closed parse errors, and exact `file:line:col` locations
+- [ ] **Enforce the model's token limits before calling.** Jev allows 32k tokens for state plus any one question and 64k per request, but `check-budget` only stops at 512,000 bytes. Batches are already capped so they cannot push a request that fits past 64k; a single oversized file still gets through to the provider. Must allow for the opt-in long-context header (262k).
+- [ ] **Decide whether to normalize state that differs only in labels.** `:fn` and `:public-fn` rules on the same function do not share a call because `:scope` is in the state, and `:graph {:edges :require}` leaves do not share with `:file` rules because they add the namespace as `:symbol`. Normalizing would save calls but changes what the model sees, so compare answers first.
 
 ---
 
-## Milestone 5 — Deterministic Rules, Transitive Graph Rules & Plugin Seam
+## 2. Configurable N-Hop Graph Context Injection (`:include-context`)
 
-- [x] Implement deterministic rules (e.g., module encapsulation: `domain/*/**` private to `domain/*`, require boundary enforcement, forbidden var usages)
-- [x] Implement hybrid transitive graph rules (classify direct DB/I/O via decision model, propagate reachability deterministically through the require/call graph with concrete shortest-path traces)
-- [x] Extend Git diff/PR mode (`host/git.clj` + engine) with hunk-level diff filtering for symbol scopes and surrounding graph context loading when graph rules are active
-- [x] Expose custom Pavlov bthread plugins (`:plugins`) and custom policy routers (`:policy`) in `solon.edn` and `api/check!`
-- [x] **Verify:** Integration tests + Pavlov model-checking tests confirming custom bthreads compose and short-circuit cleanly with declarative rules
-
----
-
-## Milestone 6 — Standalone CLI Packaging, Additional Providers & Built-In Presets
-
-- [ ] **Standalone CLI packaging (`bbin` + executable entrypoint):**
-  - Add a `bbin`-installable entrypoint (`:bbin/bin` in `bb.edn` + thin CLI wrapper/entrypoint) so `bbin install io.github.thomascothran/solon` or `bbin install .` exposes a `solon` command runnable from any repository
-  - Add `--version` / `-v` and verify `--root`, `solon.edn`, `.solon-cache`, and Git scope resolve relative to the caller's working directory
-  - Document standalone installation (`bbin`, `deps.edn`, `bb.edn`) in `README.md`
-- [ ] **Additional `pavlov-ai` decision backends & provider config:**
-  - Expose provider options (`:base-url`, `:timeout-ms`, `:extra-body`) for custom/self-hosted Decisions API endpoints (e.g., local Jev/TypeSafe servers)
-  - Wire additional `pavlov-ai` backends (`:openai-compatible` for local Ollama/vLLM/OpenAI-compatible models, plus optional `:claude-cli` / `:pi-cli` structured decision adapters with explicit JSON schema prompting and Malli validation, failing closed on missing binaries or malformed output)
-  - Keep disk cache keys partitioned cleanly by effective provider + model + structured input
-- [ ] **Built-in Clojure rule presets (`:presets` in `solon.edn`):**
-  - Implement pure `core/presets.cljc` shipping composable, parameterized out-of-the-box rules:
-    1. `:clojure/domain-purity` — domain language & purity (`:noul` + `:score`)
-    2. `:clojure/db-isolation` — hybrid transitive require/call-graph DB/I/O isolation
-    3. `:clojure/module-encapsulation` — deterministic `domain/*/**` encapsulation
-    4. `:clojure/vertical-slice-placement` — `:choice` placement check backed by a user's `:catalogs` domain catalog
-    5. `:clojure/docstring-discipline` — `:docstring` scope quality check (what/when/not-how + missing docstrings)
-  - Support declarative `:presets` in `solon.edn` (keyword shorthand or parameterized maps with overrides/exclusions), expanded purely inside `core/config.cljc`
-- [ ] **Verify:** Shared provider contract suite (normalization, budget guard, anomaly fail-closed, cache partitioning), cross-directory `bbin`/CLI invocation tests, and end-to-end smoke tests for all 5 built-in presets
+- [ ] **Config schema & validation (`core/config.cljc`, `core/facts.cljc`):**
+  - Add opt-in `:include-context` on symbol-scoped rules (`:public-fn`, `:fn`, `:docstring`), e.g.:
+    ```clojure
+    :include-context {:ns-form? true
+                      :callees {:hops 1 :signatures-only? true}
+                      :callers {:hops 0}}
+    ```
+  - Make hop depth configurable via `:hops` (defaulting to `1` when `:callees`/`:callers` is enabled, supporting `0..N`), with format controls (`:signatures-only?`, `:docstrings-only?`, or full body) to keep payload size tight on deeper hops.
+  - Derive required extractor graph capabilities automatically (`core/facts.cljc`) so rules using `:include-context` request surrounding graph facts in Git-scoped runs too.
+- [ ] **Protect answer accuracy:**
+  - Keep `:include-context` opt-in per rule. Related code is a strong distractor: in a one-off trial, adding a DB-writing caller to a pure function's state moved "Does this code perform I/O?" from 0.01 to 0.45.
+  - Document that questions on these rules should name `target.content` rather than say "this code" (that wording stayed at 0.01), and consider a config warning.
+- [ ] **Deterministic graph context builder (`core/rules.cljc`, `core/decisions.cljc`):**
+  - Traverse normalized `:definitions` and `:var-usages` across Clojure, JS/TS, and Java with cycle protection (`visited` set), hop-distance metadata, and canonical deterministic sorting (so SHA-256 cache keys stay stable).
+  - Attach the extracted structural context cleanly inside the structured `:state` sent to the decision model (omitting volatile line/column numbers from cached state) and enforce fail-closed budget checks without silent truncation.
+- [ ] **Verify:**
+  - Unit + integration tests across Clojure, JS/TS, and Java covering: `:ns-form?`, 1-hop vs multi-hop `:callees`/`:callers`, cyclic call graphs, `:signatures-only?` vs full source, cache invalidation when a callee changes, Git-scoped surrounding graph loading, and budget overflow fail-closed behavior.
 
 ---
 
-## Milestone 7 (Future Phase) — Extra Context, Cross-File Rules & Squint Portability
+## 3. Barriers / Sanitizers for `:graph` Rules (`:barrier` / `:stop-when`)
 
-- [ ] Design and implement extra background context separate from target `:scope` (e.g., reviewing `:public-fn` in light of its enclosing namespace, or pairing `domain/*.clj` with `domain/**/schema.clj` for schema-backed entity consistency)
-- [ ] Update `docs/design.md` with settled contracts (git-scoping LSC, bthread event taxonomy, provider/cache contracts, findings/policy contracts) and Phase 2 extra-context / cross-file rule specifications
-- [ ] Validate pure `.cljc` core compiles and passes tests under Squint JS with thin Node host adapters
+- [ ] **Config schema & validation (`core/config.cljc`):**
+  - Extend `:graph` rule specs with an optional `:barrier` (or `:stop-when`) clause supporting:
+    - **Deterministic barriers:** matching approved call guards (e.g. `:calls ["app.auth/require-role!"]`), namespace/path boundary patterns (`:ns`, `:files`), or symbol name patterns (`:names`).
+    - **Semantic decision-model barriers:** a typed question + predicate (e.g. *"Does this function isolate, validate, or translate the downstream side effect behind an approved boundary?"*) evaluated lazily only on candidate intermediate nodes along paths reaching a flagged leaf.
+- [ ] **Barrier-aware BFS propagation (`core/rules.cljc`, `core/engine/graph_rule.cljc`):**
+  - Stop propagation along edges that pass through a satisfied barrier node, while still reporting any *unbarriered* shortest-path `:trace` from root to flagged leaf (e.g. if one path is guarded and a sibling path bypasses the guard, report the unguarded path).
+  - Reuse per-question caching, coalescing, and fail-closed budget checks for semantic barrier evaluations.
+- [ ] **Verify:**
+  - Unit, Pavlov model-checking, and E2E tests covering: deterministic barriers, semantic barriers, diamond graphs (one guarded path + one unguarded path), cycle handling, and shortest-path `:trace` accuracy across `:edges :require` and `:edges :call`.
+
+---
+
+## 4. Fixture-Based Rule Calibration (`solon calibrate` / `:examples`)
+
+- [ ] **Fixture declarations (`core/config.cljc`):**
+  - Support labeled rule examples inline (`:examples {:pass [...] :fail [...]}`) or via external fixture directories/files (`:fixtures "solon-fixtures/<rule-id>"`), supporting both `:file` and symbol-scoped targets.
+- [ ] **Calibration runner & reporting (`core/calibrate.cljc`, `api.clj`, `cli.clj`):**
+  - Add `solon/calibrate!` and `bb solon calibrate` (or `--calibrate`) to evaluate declared fixtures against the configured decision model/provider.
+  - Compute per-rule and per-question score distributions, true/false positives & negatives, precision/recall, separation margins, and flag miscalibrated `:warn`/`:fail` thresholds (with suggested cutoffs when classes are separable).
+  - Exit non-zero when fixtures fail expected verdicts so calibration can run in CI when tuning `:ask` prompts or upgrading models (e.g. `jev-1.14` → `jev-1.15` / `pplx-decider`).
+- [ ] **Verify:**
+  - Deterministic mock-provider unit tests + CLI tests covering passing/failing fixtures, threshold recommendations, `:noul`/`:choice`/`:score` + compound `:verdict` rules, and fail-closed invalid fixture errors.
+
+---
+
+## 5. SARIF Output Format (`--format sarif`)
+
+- [ ] **SARIF 2.1.0 formatter (`core/report.cljc`, `cli.clj`, `api.clj`):**
+  - Add `:sarif` to `report/valid-formats` and wire `--format sarif` through `cli.clj` and `api.clj`.
+  - Emit valid SARIF 2.1.0 JSON mapping:
+    - `runs[].tool.driver.rules` from configured rules (`id`, `shortDescription`, default severity).
+    - `runs[].results` with exact `physicalLocation` (`artifactLocation.uri`, `region.startLine`/`startColumn`/`endLine`/`endColumn`), level (`error` / `warning`), rule ID, message, and deterministic partial fingerprints.
+    - `:graph` dependency `:trace` hops as `codeFlows` / `relatedLocations`.
+- [ ] **Verify:**
+  - Pure formatter tests validating deterministic SARIF 2.1.0 structure for semantic findings, deterministic findings, `:graph` traces, parse errors, and zero-finding runs, plus CLI `--format sarif` integration test.
+
+---
+
+## 6. Fast `--files` Target Flag & Coding-Agent Hook Mode
+
+- [ ] **Explicit file-list scoping (`cli.clj`, `api.clj`, `host/fs.clj`):**
+  - Add `--files <path...>` (repeatable or comma/space-separated) to `cli.clj` and `:files` option to `api/check!`.
+  - Evaluate only the specified files (validating safe repo-relative paths inside `--root` and respecting `.gitignore` / `:ignore`), loading surrounding files only when an active rule requires graph capabilities (`:graph`, `:module-encapsulation`, `:include-context`).
+  - Reject invalid combinations with Git scope flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`) fail-closed with exit `2`.
+- [ ] **Coding-agent post-edit hook docs/recipe (`README.md` / `examples/`):**
+  - Document a lightweight `PostToolUse` hook adapter (Claude Code / Codex) invoking `bb solon --files <edited-file> --format json` for sub-second post-edit guardrails.
+- [ ] **Verify:**
+  - CLI + API tests for single and multiple `--files`, path-traversal rejection (exit `2`), conflict rejection with Git flags, surrounding graph loading when needed, and zero unnecessary extraction on untouched files.
+
+---
+
+## Backlog / Later
+
+- [ ] **Optional `ast-grep` / tree-sitter extractor & sub-function scopes**
+  - Add an optional `ast-grep` (or tree-sitter) extractor to `extractor.registry` to unlock multi-language structural support beyond Clojure and JS/TS (Python, Go, Rust, Java, SQL, etc.) without writing a bespoke compiler-API extractor per language.
+  - Support fine-grained sub-function AST scopes / selectors (e.g. call expressions, JSX elements, `try`/`catch` blocks, route handlers, SQL query literals) so semantic and deterministic rules can target exact AST nodes rather than whole files or top-level functions.
+
+- [ ] **Deterministic pre-filters on semantic rules & decision-model triage on deterministic checks**
+  - Add a cheap `:matches` regex/AST pre-filter on semantic rules to skip model calls when a target doesn't contain the relevant construct.
+  - Allow an optional `:triage` / `:verify` decision-model stage on deterministic `:check` rules (e.g. `:forbid-patterns`) so deterministic scanning finds candidate sites at zero cost and the decision model only adjudicates hits to suppress false positives.
+
+- [ ] **Baseline / ratchet mode & auditable inline suppressions**
+  - Support `--write-baseline` and `--baseline <file>` fingerprinted by symbol/content hash so teams can adopt Solon incrementally on legacy repos and fail CI only on new violations.
+  - Support explicit inline suppressions (e.g. `; solon-allow :rule-id "reason"`) with optional required rationale strings.
+
+- [ ] **Per-rule model routing & uncertainty escalation**
+  - Allow per-rule `:provider` / `:model` overrides in `solon.edn` and optional two-stage cascades (screen with a fast/cheap decision model, escalate to a stronger model only when probability falls in a configurable uncertain band such as `0.35..0.65`).
+
+- [ ] **Churn-weighted tech-debt ranking mode (`--rank`)**
+  - Combine `:score` rule outputs with recent Git commit churn (`host.git`) to emit a prioritized refactoring leaderboard alongside pass/fail CI gating.

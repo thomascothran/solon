@@ -9,6 +9,7 @@
             [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.engine.cache :as cache]
             [tech.thomascothran.solon.core.engine.extractor :as extractor]
+            [tech.thomascothran.solon.core.engine.model-batch :as model-batch]
             [tech.thomascothran.solon.core.engine.orchestrator :as orchestrator]
             [tech.thomascothran.solon.core.engine.policy :as engine-policy]
             [tech.thomascothran.solon.core.engine.provider :as provider]
@@ -71,7 +72,8 @@
     :or {dry-run? false
          strict? false
          kill-after 120000}}]
-  (let [handler (or ai-handler
+  (let [budget-fn (or budget-fn decisions/check-budget)
+        handler (or ai-handler
                     (when ai-config
                       (ai/make-handler ai-config)))
         io-opts (cond-> {}
@@ -103,12 +105,14 @@
                      (into (if cache-bthread
                              [[:cache cache-bthread]]
                              (cache/make-noop-cache-bthreads)))
-                     (into [[:budget-check (provider/make-budget-check-bthread
-                                            (or budget-fn decisions/check-budget))]
+                     (into [[:budget-check (provider/make-budget-check-bthread budget-fn)]
                             [:policy (engine-policy/make-policy-bthread eff-policy-fn eff-policy-cfg)]
                             [:reporter (reporter/make-reporter-bthread
                                         (or format-fn report/format-terminal))]])
-                     (into plugin-bthreads))
+                     (into plugin-bthreads)
+                     ;; Last means lowest priority: batches close only once no
+                     ;; other bthread, plugins included, can progress.
+                     (conj [:model-batcher (model-batch/make-model-batcher-bthread budget-fn)]))
         terminal @(bp/execute! bthreads
                                (cond-> {:request-event (cond-> {:type :solon/run-started
                                                                 :config config

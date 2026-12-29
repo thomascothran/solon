@@ -15,6 +15,16 @@
 
 (def default-max-bytes 512000)
 
+(def max-questions-per-call 256)
+
+(def max-batch-question-bytes
+  "Most serialized question text that rules may pool into one shared call.
+   Jev allows 32k tokens for the state plus any one question and 64k for the
+   whole request. Any unit that fits alone therefore still fits in a batch if the
+   pooled questions stay under 32k tokens; 64000 bytes is that limit at a
+   conservative 2 bytes per token."
+  64000)
+
 (defn- unit-number?
   [x]
   (and (number? x)
@@ -115,7 +125,7 @@
    or ad-hoc decision request."
   [{:keys [rule questions target state context]}]
   (let [qs (or (:questions rule) questions)]
-    (when (or (not (map? qs)) (empty? qs) (> (count qs) 256))
+    (when (or (not (map? qs)) (empty? qs) (> (count qs) max-questions-per-call))
       (throw (ex-info "Decision API requires 1-256 questions per call"
                       {:type :solon/invalid-request
                        :question-count (count qs)})))
@@ -126,6 +136,13 @@
   ^long [^String s]
   #?(:clj (alength (.getBytes s "UTF-8"))
      :cljs (.-length s)))
+
+(defn questions-batchable?
+  "True when QUESTIONS pooled from several rules are small enough for one call."
+  [questions]
+  (and (<= (count questions) max-questions-per-call)
+       (<= (utf8-byte-length (json/write-str (update-vals questions normalize-question)))
+           max-batch-question-bytes)))
 
 (defn check-budget
   "Pre-flight fail-closed context budget check for {:rule :target :state :context}.

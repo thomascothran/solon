@@ -114,28 +114,45 @@
                       (contains? fail-on rule-id)))
              (and (fn? fail-on) (fail-on ctx))))))
 
+(defn- mock-answers
+  [responses {:keys [input] :as ctx}]
+  (let [override (lookup-response responses ctx)]
+    (reduce-kv
+     (fn [acc q-id q]
+       (assoc acc q-id (if-let [ov (get override q-id)]
+                         (mock-answer->wire q ov)
+                         (default-wire-answer-for-question q))))
+     {}
+     (:questions input))))
+
+(defn- member-ctx
+  "View one rule's part of a shared call as if that rule had called alone, so
+   fixtures keep addressing rules and question ids rather than wire keys."
+  [input {:keys [rule-id target wire-keys]}]
+  {:rule-id rule-id
+   :target target
+   :input (assoc input :questions (update-vals wire-keys #(get (:questions input) %)))})
+
 (defmethod ai-provider/call! :solon/mock
   [_provider {:keys [input responses fail-on calls-atom]
-              :solon/keys [rule-id target]}]
-  (let [ctx {:rule-id rule-id
-             :target target
-             :input input}]
+              :solon/keys [rule-id target members]}]
+  (let [ctxs (if members
+               (mapv #(member-ctx input %) members)
+               [{:rule-id rule-id :target target :input input}])]
     (when calls-atom
-      (swap! calls-atom conj {:rule-id rule-id :target target}))
-    (if (should-fail? fail-on ctx)
+      (swap! calls-atom conj (if members
+                               {:rule-ids (mapv :rule-id members) :target target}
+                               {:rule-id rule-id :target target})))
+    (if (some #(should-fail? fail-on %) ctxs)
       {:cognitect.anomalies/category :cognitect.anomalies/unavailable
        :cognitect.anomalies/message "Simulated mock provider failure"
        :kind :mock-failure}
-      (let [override (lookup-response responses ctx)
-            answers (reduce-kv
-                      (fn [acc q-id q]
-                        (let [ans (if-let [ov (get override q-id)]
-                                    (mock-answer->wire q ov)
-                                    (default-wire-answer-for-question q))]
-                          (assoc acc q-id ans)))
-                      {}
-                      (:questions input))]
-        {:data answers}))))
+      {:data (if members
+               (into {}
+                     (mapcat (fn [{:keys [wire-keys]} ctx]
+                               (update-keys (mock-answers responses ctx) wire-keys))
+                             members ctxs))
+               (mock-answers responses (first ctxs)))})))
 
 (defn make-mock-ai-config
   "Build a pavlov-ai config map targeting the :solon/mock provider.
@@ -145,7 +162,8 @@
                  [rule-id path], path, rule-id, or :default -> {q-id answer},
                  or a function (fn [{:keys [rule-id target input]}] -> {q-id answer})
    - :fail-on    true, set of target/symbol/path/rule-id keys, or predicate fn
-   - :calls-atom optional atom recording every model call"
+   - :calls-atom optional atom recording every model call as {:rule-id :target},
+                 or {:rule-ids :target} when several rules shared the call"
   ([] (make-mock-ai-config {}))
   ([{:keys [model responses fail-on calls-atom]}]
    {:provider :solon/mock

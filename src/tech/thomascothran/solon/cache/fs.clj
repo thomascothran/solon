@@ -1,11 +1,14 @@
 (ns tech.thomascothran.solon.cache.fs
   "Local disk content-hash evaluation cache for Solon.
 
-   What is hashed (SHA-256):
+   One entry per question. What is hashed (SHA-256):
      - Cache schema version
      - Provider keyword and effective model ID
-     - Canonicalized Decisions API :input (formatted target path + file content,
-       plus each question's :type, :instructions, and :criteria)
+     - Hash of the canonicalized Decisions API :state (formatted target path +
+       file content + resolved context)
+     - That question's own :type, :instructions, and :criteria
+
+   Adding or editing one question therefore leaves its siblings cached.
 
    Why gates (:warn / :fail / :message) are intentionally excluded from the key:
      Decision models return calibrated probabilities independent of Solon's
@@ -20,10 +23,11 @@
             [clojure.edn :as edn]
             [tech.thomascothran.pavlov.bthread :as b]
             [tech.thomascothran.solon.core.decisions :as decisions]
+            [tech.thomascothran.solon.core.engine.cache :as engine-cache]
             [tech.thomascothran.solon.core.engine.single-bid :as single-bid])
   (:import [java.security MessageDigest]))
 
-(def cache-version 2)
+(def cache-version 3)
 
 (defn- canonicalize
   "Recursively sort maps so pr-str produces a deterministic representation."
@@ -57,16 +61,25 @@
       (.append sb (format "%02x" (bit-and 0xff (aget bytes i)))))
     (.toString sb)))
 
-(defn cache-key
-  "Compute deterministic SHA-256 cache key for an evaluation unit and provider/model."
+(defn question-keys
+  "Return {q-id SHA-256 cache key} for the questions of :rule asked about one
+   state. A key covers provider, model, state, and that question's own spec, but
+   not its id or its rule, so rules asking the same question share an entry."
   [{:keys [rule target state context provider model]}]
-  (let [effective-model (or (:model rule) model)
-        input (decisions/build-input {:rule rule :target target :state state :context context})
-        payload (canonicalize {:cache-version cache-version
-                               :provider (keyword (or provider :unknown))
-                               :model (str effective-model)
-                               :input input})]
-    (sha256-hex (pr-str payload))))
+  (let [{:keys [state questions]} (decisions/build-input {:rule rule
+                                                          :target target
+                                                          :state state
+                                                          :context context})
+        state-hash (sha256-hex (pr-str (canonicalize state)))]
+    (update-vals questions
+                 (fn [question]
+                   (sha256-hex
+                    (pr-str
+                     (canonicalize {:cache-version cache-version
+                                    :provider (keyword (or provider :unknown))
+                                    :model (str (or (:model rule) model))
+                                    :state-hash state-hash
+                                    :question question})))))))
 
 (defn entry-path
   "Return the filesystem path for cache entry KEY inside CACHE-DIR."
@@ -74,27 +87,27 @@
   (str (fs/path cache-dir (str key ".edn"))))
 
 (defn- valid-entry?
-  [entry expected-key rule]
+  [entry expected-key question]
   (and (map? entry)
        (= cache-version (:cache-version entry))
        (= expected-key (:key entry))
-       (map? (:answers entry))
-       (every? #(contains? (:answers entry) %) (keys (:questions rule)))))
+       (map? (:answer entry))
+       (= (keyword (:type question)) (:type (:answer entry)))))
 
 (defn read-entry
-  "Read and validate a cached answers map from disk. Returns nil on miss or corruption."
-  [cache-dir key rule]
+  "Read and validate the cached answer to QUESTION. Returns nil on miss or corruption."
+  [cache-dir key question]
   (let [p (entry-path cache-dir key)]
     (when (fs/regular-file? p)
       (try
         (let [entry (edn/read-string (slurp p))]
-          (when (valid-entry? entry key rule)
-            (:answers entry)))
+          (when (valid-entry? entry key question)
+            (:answer entry)))
         (catch Exception _ nil)))))
 
 (defn write-entry!
-  "Atomically write a cache entry to disk. Swallows IO errors (cache-store is cold)."
-  [cache-dir {:keys [key provider model rule target answers]}]
+  "Atomically write one question's answer to disk. Swallows IO errors (cache-store is cold)."
+  [cache-dir {:keys [key provider model target question answer]}]
   (try
     (fs/create-dirs cache-dir)
     (let [dest (entry-path cache-dir key)
@@ -102,10 +115,10 @@
           payload {:cache-version cache-version
                    :key key
                    :provider provider
-                   :model (or (:model rule) model)
-                   :rule-id (:id rule)
+                   :model model
                    :target target
-                   :answers answers}]
+                   :question (:ask question)
+                   :answer answer}]
       (spit tmp (pr-str payload))
       (try
         (fs/move tmp dest {:replace-existing true :atomic-move true})
@@ -114,34 +127,34 @@
       dest)
     (catch Exception _ nil)))
 
+(defn- event-question-keys
+  "Cache keys for a lookup or store EVENT, or nil when its input is invalid (the
+   budget check then fails the unit closed)."
+  [event opts]
+  (try
+    (question-keys (merge (select-keys event [:rule :target :state :context])
+                          (select-keys opts [:provider :model])))
+    (catch Exception _ nil)))
+
 (defn make-lookup-bthread
   "Disk-backed :solon/cache-lookup bthread replying with addressed
-   [:solon/cache-hit unit-id] or [:solon/cache-miss unit-id]."
+   [:solon/cache-hit unit-id] or [:solon/cache-miss unit-id]; a miss carries the
+   :answers that were found."
   [{:keys [cache-dir provider model]}]
   (b/scenario
    [{:wait-on #{:solon/cache-lookup}}
     (fn [{:keys [event state]}]
-      (let [{:keys [cache-dir provider model replies]} state
-            uid (:unit-id event)
+      (let [{:keys [cache-dir replies]} state
             rule (:rule event)
-            k (try
-                (cache-key {:rule rule
-                            :target (:target event)
-                            :state (:state event)
-                            :context (:context event)
-                            :provider provider
-                            :model model})
-                (catch Exception _ nil))
-            cached (when k (read-entry cache-dir k rule))]
+            cached (into {}
+                         (keep (fn [[q-id k]]
+                                 (when-let [answer (read-entry cache-dir k (get-in rule [:questions q-id]))]
+                                   [q-id answer])))
+                         (event-question-keys event state))]
         {:bid {:wait-on #{:solon/cache-lookup}
                :bthreads {[::lookup-resp replies]
                           (single-bid/make-single-bid-bthread
-                           (if cached
-                             {:request #{{:type [:solon/cache-hit uid]
-                                          :unit-id uid
-                                          :answers cached}}}
-                             {:request #{{:type [:solon/cache-miss uid]
-                                          :unit-id uid}}}))}}
+                           {:request #{(engine-cache/lookup-response (:unit-id event) rule cached)}})}}
          :state (update state :replies inc)
          :next-step :current}))]
    {:initial-state {:cache-dir cache-dir
@@ -150,29 +163,23 @@
                     :replies 0}}))
 
 (defn make-store-bthread
-  "Disk-backed :solon/cache-store bthread persisting answers by SHA-256 content key."
+  "Disk-backed :solon/cache-store bthread persisting each answer by its
+   question's SHA-256 content key."
   [{:keys [cache-dir provider model]}]
   (b/scenario
    [{:wait-on #{:solon/cache-store}}
     (fn [{:keys [event state]}]
       (let [{:keys [cache-dir provider model]} state
-            rule (:rule event)
-            target (:target event)
-            k (try
-                (cache-key {:rule rule
-                            :target target
-                            :state (:state event)
-                            :context (:context event)
-                            :provider provider
-                            :model model})
-                (catch Exception _ nil))]
-        (when k
+            rule (:rule event)]
+        (doseq [[q-id k] (event-question-keys event state)
+                :let [answer (get (:answers event) q-id)]
+                :when answer]
           (write-entry! cache-dir {:key k
                                    :provider provider
-                                   :model model
-                                   :rule rule
-                                   :target target
-                                   :answers (:answers event)})))
+                                   :model (or (:model rule) model)
+                                   :target (:target event)
+                                   :question (get-in rule [:questions q-id])
+                                   :answer answer})))
       {:bid {:wait-on #{:solon/cache-store}}
        :next-step :current})]
    {:initial-state {:cache-dir cache-dir

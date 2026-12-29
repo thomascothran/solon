@@ -10,8 +10,8 @@
             [tech.thomascothran.solon.provider.mock :as mock]))
 
 (defn- request-lookup
-  [{{:keys [uid]} :state}]
-  {:bid {:request #{{:type :solon/cache-lookup :unit-id uid :state "code"}}}})
+  [{{:keys [uid rule]} :state}]
+  {:bid {:request #{{:type :solon/cache-lookup :unit-id uid :rule rule :state "code"}}}})
 
 (defn- await-lookup-reply
   [{{:keys [uid]} :state}]
@@ -20,13 +20,15 @@
 (deftest cache-bthreads-lookup-and-store-test
   (testing "lookup misses initially with addressed event, store persists, subsequent lookup hits"
     (let [uid [:r "a.clj"]
+          rule {:id :r :questions {:q {:type :noul :ask "Question?"}}}
           mem (atom {})
           driver (b/scenario
                   [request-lookup
                    await-lookup-reply
-                   (fn [{:keys [event] {:keys [uid] :as state} :state}]
+                   (fn [{:keys [event] {:keys [uid rule] :as state} :state}]
                      {:bid {:request #{{:type :solon/cache-store
                                         :unit-id uid
+                                        :rule rule
                                         :state "code"
                                         :answers {:q {:type :noul :noul 0.1}}}}}
                       :state (assoc state :first-outcome (:type event))})
@@ -38,7 +40,7 @@
                                         :first-outcome (:first-outcome state)
                                         :second-outcome (:type event)
                                         :answers (:answers event)}}}})]
-                  {:initial-state {:uid uid}})
+                  {:initial-state {:uid uid :rule rule}})
           terminal @(bp/execute! (into [[:driver driver]] (cache/make-noop-cache-bthreads mem))
                                  {:kill-after 5000})]
       (is (= [:solon/cache-miss uid] (:first-outcome terminal)))

@@ -6,6 +6,7 @@
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]
             [tech.thomascothran.solon.core.engine.graph-rule :as graph-rule]
+            [tech.thomascothran.solon.core.engine.model-batch :as model-batch]
             [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.rules :as rules]))
@@ -164,8 +165,19 @@
              det-units (rules/resolve-deterministic-units (:rules config) extracted-facts)
              graph-plans (mapv #(rules/plan-graph-rule % extracted-facts)
                                (filter rules/graph-rule? (:rules config)))
-             graph-compiled (mapv #(graph-rule/make-graph-rule-bthreads % dry-run?) graph-plans)
-             all-direct-units (into (vec semantic-units) det-units)
+             unit->batch-key (if dry-run?
+                               {}
+                               (model-batch/batch-keys
+                                (into (vec semantic-units) (mapcat :leaf-units) graph-plans)))
+             with-batch-key (fn [unit]
+                              (if-let [k (get unit->batch-key (:unit-id unit))]
+                                (assoc unit :batch-key k)
+                                unit))
+             graph-compiled (mapv #(graph-rule/make-graph-rule-bthreads
+                                    (update % :leaf-units (partial mapv with-batch-key))
+                                    dry-run?)
+                                  graph-plans)
+             all-direct-units (into (mapv with-batch-key semantic-units) det-units)
              direct-bthreads (into {}
                                    (mapcat #(declarative-unit/make-declarative-unit-bthreads
                                               (assoc % :dry-run? dry-run?))

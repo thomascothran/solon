@@ -189,6 +189,7 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 - **`clj-kondo` integration:** Pure `:file` configs never invoke `clj-kondo`. When any rule uses `:public-fn`, `:fn`, `:docstring`, or a `:check` other than `:forbid-patterns`, Solon runs in-process `clj-kondo.core/run!` if already on the JVM classpath, or shells out to the `clj-kondo` CLI on `PATH` (honoring `<root>/.clj-kondo/config.edn` `:lint-as` mappings). Missing `clj-kondo` fails closed with exit `2`.
 - **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
 - **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
+- **Shared model calls:** Rules whose decision-model `:state` is identical (same target, scope, `:context`, and model) send their questions in one call, and each question is cached separately, so editing one question re-asks only that one. Solon never merges *different* states: unrelated context makes decision models less accurate. See [`docs/design.md`](docs/design.md#sharing-one-model-call-between-rules).
 
 #### Closed-Over Locals (`:forbid-closed-over-locals`)
 
@@ -252,7 +253,7 @@ Register custom Pavlov bthreads under `:plugins` and a custom policy router unde
  :rules [...]}
 ```
 
-- Guard plugins (`:await false`, default) run alongside declarative rules, may block `:solon/cache-lookup`/`:solon/evaluate-model` and short-circuit units cleanly via `:solon/unit-skipped`, and may emit ad-hoc `:solon/finding` / `:solon/error` events.
+- Guard plugins (`:await false`, default) run alongside declarative rules, may block `:solon/cache-lookup`/`:solon/evaluate-model` and short-circuit units cleanly via `:solon/unit-skipped`, and may emit ad-hoc `:solon/finding` / `:solon/error` events. To hold back a single unit, block its `:solon/cache-lookup`: one `:solon/evaluate-model` event may ask for several rules, listed under `:unit-ids`.
 - Awaited contributor plugins (`:await true`) hold `:solon/units-settled` until they emit `:solon/plugin-completed` (or fail closed via `:solon/plugin-failed`).
 - Custom policy routers receive `[results opts]` (with `:default-route` and `:config`) and fail closed if they throw or return an invalid policy result.
 

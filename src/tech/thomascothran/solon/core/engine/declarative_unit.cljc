@@ -28,6 +28,52 @@
   (and (= uid (:unit-id event))
        (contains? unit-terminal-events (:type event))))
 
+(defn asked-rule
+  "UNIT's rule narrowed to the questions the model must still answer. The full
+   rule stays on :rule because its gates need cached and fresh answers together."
+  [unit]
+  (or (:asked-rule unit) (:rule unit)))
+
+(defn- ask-only-uncached
+  "Narrow UNIT to the questions missing from CACHED-ANSWERS."
+  [{:keys [rule] :as unit} cached-answers]
+  (let [cached (select-keys cached-answers (keys (:questions rule)))
+        uncached (reduce dissoc (:questions rule) (keys cached))]
+    (if (or (empty? cached) (empty? uncached))
+      unit
+      (assoc unit
+             :asked-rule (assoc rule :questions uncached)
+             :cached-answers cached))))
+
+(defn- check-budget-event
+  "The pre-flight budget check for one unit's unanswered questions."
+  [{:keys [unit-id target content context] :as unit}]
+  (cond-> {:type :solon/check-budget
+           :unit-id unit-id
+           :rule (asked-rule unit)
+           :target target
+           :state content}
+    (some? context) (assoc :context context)))
+
+(defn evaluate-model-event
+  "The decision-model request for one unit's unanswered questions."
+  [{:keys [unit-id rule target content context] :as unit}]
+  {:type :solon/evaluate-model
+   :unit-id unit-id
+   :unit-ids [unit-id]
+   :call-id unit-id
+   :input (decisions/build-input {:rule (asked-rule unit)
+                                  :target target
+                                  :state content
+                                  :context context})
+   :schema (decisions/build-answer-schema (asked-rule unit))
+   :success-event-type [:solon/model-evaluated unit-id]
+   :failure-event-type [:solon/model-failed unit-id]
+   :provider-options (cond-> {:solon/unit-id unit-id
+                              :solon/rule-id (:id rule)
+                              :solon/target target}
+                       (:model rule) (assoc :model (:model rule)))})
+
 (defn match-rule-units
   "Match configured semantic rules against normalized facts
    ({:files :contexts :clojure :changed-lines}) or legacy (rules files) /
@@ -181,31 +227,34 @@
                       :wait-set (into #{evaluated-type failed-type} unit-terminal-events)}})))
 
 (defn make-model-evaluated-bthread
-  "On model success for this unit, normalize wire answers, evaluate predicates,
-   store in cache (cold), and emit :solon/unit-evaluated; exit cleanly on failure
-   or external unit settlement."
-  [{:keys [unit-id rule target content context suppress-findings?]}]
+  "On model success for this unit, normalize wire answers, combine them with any
+   answers already cached, evaluate predicates, store the fresh answers in cache
+   (cold), and emit :solon/unit-evaluated; exit cleanly on failure or external
+   unit settlement."
+  [{:keys [unit-id rule target content context suppress-findings? cached-answers]
+    :as unit}]
   (let [evaluated-type [:solon/model-evaluated unit-id]
         failed-type [:solon/model-failed unit-id]]
     (b/scenario
      [await-outcome
       (fn [{:keys [event state]}]
-        (let [{:keys [unit-id rule target content context evaluated-type failed-type]} state]
+        (let [{:keys [unit-id rule asked-rule cached-answers target content context evaluated-type failed-type]} state]
           (cond
             (settled-for? unit-id event)
             {:bid nil}
 
             (= evaluated-type (:type event))
-            (let [answers (if (contains? event :data)
-                            (decisions/normalize-answers rule (:data event))
-                            (:answers event))
+            (let [fresh-answers (if (contains? event :data)
+                                  (decisions/normalize-answers asked-rule (:data event))
+                                  (:answers event))
+                  answers (merge cached-answers fresh-answers)
                   findings (predicates/evaluate-rule rule target answers)]
               {:bid {:request #{(cond-> {:type :solon/cache-store
                                          :unit-id unit-id
-                                         :rule rule
+                                         :rule asked-rule
                                          :target target
                                          :state content
-                                         :answers answers}
+                                         :answers fresh-answers}
                                   (some? context) (assoc :context context))}}
                :state (cond-> (assoc state
                                      :answers answers
@@ -230,6 +279,8 @@
                :hot true}})]
      {:initial-state {:unit-id unit-id
                       :rule rule
+                      :asked-rule (asked-rule unit)
+                      :cached-answers cached-answers
                       :target target
                       :content content
                       :context context
@@ -277,24 +328,17 @@
 
 (defn make-budget-ok-bthread
   "When budget check succeeds, request pavlov-ai model evaluation and spawn
-   model-outcome bthreads; exit cleanly on budget overflow or external settlement."
-  [{:keys [unit-id rule target content context] :as unit}]
+   model-outcome bthreads; exit cleanly on budget overflow or external settlement.
+   A unit with a :batch-key shares its state with other units, so it hands its
+   questions to the model batcher instead of calling the model itself."
+  [{:keys [unit-id batch-key] :as unit}]
   (let [ok-type [:solon/budget-ok unit-id]
         exceeded-type [:solon/budget-exceeded unit-id]
-        eval-ev {:type :solon/evaluate-model
-                 :unit-id unit-id
-                 :call-id unit-id
-                 :input (decisions/build-input {:rule rule
-                                                :target target
-                                                :state content
-                                                :context context})
-                 :schema (decisions/build-answer-schema rule)
-                 :success-event-type [:solon/model-evaluated unit-id]
-                 :failure-event-type [:solon/model-failed unit-id]
-                 :provider-options (cond-> {:solon/unit-id unit-id
-                                            :solon/rule-id (:id rule)
-                                            :solon/target target}
-                                     (:model rule) (assoc :model (:model rule)))}]
+        eval-ev (if batch-key
+                  {:type :solon/model-requested
+                   :unit-id unit-id
+                   :unit unit}
+                  (evaluate-model-event unit))]
     (b/scenario
      [await-outcome
       (fn [{:keys [event state]}]
@@ -378,28 +422,27 @@
 
 (defn make-cache-miss-bthread
   "On cache miss for this unit, request pre-flight budget check and spawn
-   budget-outcome bthreads; exit cleanly on cache hit or external settlement."
-  [{:keys [unit-id rule target content context] :as unit}]
+   budget-outcome bthreads; exit cleanly on cache hit or external settlement.
+   A miss may carry :answers for the questions that were cached; only the rest
+   are asked."
+  [{:keys [unit-id] :as unit}]
   (let [hit-type [:solon/cache-hit unit-id]
-        miss-type [:solon/cache-miss unit-id]
-        budget-ev (cond-> {:type :solon/check-budget
-                           :unit-id unit-id
-                           :rule rule
-                           :target target
-                           :state content}
-                    (some? context) (assoc :context context))]
+        miss-type [:solon/cache-miss unit-id]]
     (b/scenario
      [await-outcome
       (fn [{:keys [event state]}]
-        (let [{:keys [unit unit-id request-event hit-type miss-type]} state]
+        (let [{:keys [unit unit-id hit-type miss-type]} state]
           (cond
             (settled-for? unit-id event)
             {:bid nil}
 
             (= miss-type (:type event))
-            {:bid (assoc (request-bid request-event)
-                         :bthreads {[::budget-exceeded unit-id] (make-budget-exceeded-bthread unit)
-                                    [::budget-ok unit-id]       (make-budget-ok-bthread unit)})}
+            (let [asking (ask-only-uncached unit (:answers event))
+                  request-event (check-budget-event asking)]
+              {:bid (assoc (request-bid request-event)
+                           :bthreads {[::budget-exceeded unit-id] (make-budget-exceeded-bthread asking)
+                                      [::budget-ok unit-id]       (make-budget-ok-bthread asking)})
+               :state (assoc state :request-event request-event)})
 
             (= hit-type (:type event))
             {:bid nil}
@@ -409,7 +452,6 @@
       finish-when-requested-or-settled]
      {:initial-state {:unit unit
                       :unit-id unit-id
-                      :request-event budget-ev
                       :hit-type hit-type
                       :miss-type miss-type
                       :wait-set (into #{hit-type miss-type} unit-terminal-events)}})))

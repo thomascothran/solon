@@ -32,7 +32,7 @@ lsc-alpha universal
   extractor ->> engine: codebase_facts
 
   if engine: not dry_run and needs_model
-    engine ->> cache: lookup(content_hash, rule_id, model_id)
+    engine ->> cache: lookup(state_hash, question_hashes, model_id)
     cache ->> engine: cache_result
 
     if engine: not cache_hit
@@ -59,6 +59,51 @@ lsc-alpha universal
 - If the run is not a `dry_run` and active rules require decision-model judgments, the engine must check the evaluation cache first.
 - On a cache miss where the input fits within the model's context budget (`budget_ok`), the engine must call the decision model with typed questions, receive calibrated probabilities, and may store the result in the cache. (When `budget_ok` is false, the model is not called and a fail-closed budget error is passed to policy.)
 - The engine must then pass all deterministic facts, model results, and any errors to the pure-code policy router to obtain verdicts and findings, format them via the configured reporter, and return the report and exit status to the caller.
+
+### Sharing One Model Call Between Rules
+
+When several rules ask about the same thing, their questions go to the decision model together:
+
+```lsc
+lsc-alpha universal
+  title Rules with identical state share one model call
+  accDescr: Whenever two rules that share a decision-model state both have unanswered questions within budget, the batcher sends all of their questions in one request and hands each rule its own answers; if the request or a response is rejected, each rule asks again alone.
+
+  participant ruleA as "Rule A unit"
+  participant ruleB as "Rule B unit"
+  participant batcher as "Model Batcher"
+  participant model as "Decision Model"
+
+  var batcher.answered: bool
+  var batcher.rejected: bool
+
+  prechart
+    ruleA ->> batcher: model_requested(state, questions_a)
+    ruleB ->> batcher: model_requested(state, questions_b)
+  end
+
+  batcher ->> model: evaluate(state, questions_a_and_b)
+  model ->> batcher: outcome
+
+  if batcher: answered
+    batcher ->> ruleA: answers_a
+    batcher ->> ruleB: answers_b
+  else
+    if batcher: rejected
+      batcher ->> model: evaluate(state, questions_a)
+      batcher ->> model: evaluate(state, questions_b)
+    else
+      batcher ->> ruleA: model_failed
+      batcher ->> ruleB: model_failed
+    end
+  end
+```
+
+- **Questions are pooled; state never is.** Decision models judge each question independently, but every question sees the whole state, and unrelated state lowers accuracy. Rules share a call only when their state (target, scope, resolved context) and model are already identical.
+- **No waiting for siblings.** The batcher is the lowest-priority bthread, so a batch closes once nothing else can progress. A plugin can hold one rule back until another settles; the held rule then makes a later call.
+- **Batches stay small enough.** Rules split across calls at 256 questions, at 64,000 bytes of question text, or when the combined request fails the run's budget check. One rule's questions are never split.
+- **Rules stay isolated.** If the provider rejects a shared request, or a response fails validation, each rule asks again alone. Outages, timeouts, rate limits, and credential errors fail every rule in the batch closed, with no extra calls.
+- **The cache is per question.** Editing one question asks only that question again; the rule's gates then combine cached and fresh answers.
 
 ---
 
@@ -281,7 +326,7 @@ lsc-alpha universal
 
   if host: context_ok
     host ->> engine: facts_and_contexts(target_files, resolved_contexts)
-    engine ->> cache: lookup(structured_state_hash, rule_id, model_id)
+    engine ->> cache: lookup(structured_state_hash, question_hashes, model_id)
     cache ->> engine: cache_result
 
     if engine: not cache_hit
@@ -338,7 +383,7 @@ lsc-alpha universal
   end
 
   if engine: not dry_run and has_leaves
-    engine ->> cache: lookup(leaf_state_hash, rule_id, model_id)
+    engine ->> cache: lookup(leaf_state_hash, question_hashes, model_id)
     cache ->> engine: cache_result
 
     if engine: not cache_hit
