@@ -14,9 +14,9 @@ Traditional linters excel at syntax and local static patterns, but cannot tell w
 
 ## Usage
 
-### Writing Rules (`solon.edn` or `solon.json`)
+### Writing Rules (`solon.edn`)
 
-Create a `solon.json` or `solon.edn` file at your project root (if both exist and `--config` is not passed, Solon fails closed with an ambiguity error). Both formats decode into the exact same canonical config map; `solon.json` uses a Malli schema that also exports a Draft 2020-12 JSON Schema for editor validation (`bb schema > solon.schema.json` or `bb solon --print-schema`, referenced via top-level `"$schema"`). A single configuration can combine semantic rules (`:noul`, `:choice`, and `:score` questions with calibrated `:warn`/`:fail` thresholds where `:fail` always takes precedence over `:warn`), scoped symbol/call selection, external context documents, hybrid transitive graph rules, and pure deterministic checks:
+Create a `solon.edn` file at your project root. A single configuration can combine semantic rules (`:noul`, `:choice`, and `:score` questions with calibrated `:warn`/`:fail` thresholds where `:fail` always takes precedence over `:warn`), scoped symbol/call selection, external context documents, hybrid transitive graph rules, and pure deterministic checks:
 
 ```clojure
 {:provider {:type :openrouter
@@ -221,7 +221,7 @@ Solon supports full symbol, import, Javadoc, typed-receiver call-usage, module-e
 
 ### Custom Pavlov Plugins & Policy Routers
 
-Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` or `solon.json` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:
+Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:
 
 ```clojure
 {:plugins [{:id :short-circuit-guard
@@ -261,10 +261,6 @@ bb solon --root examples/basic --mock-responses examples/basic/mock-responses.ed
 # Treat :warn verdicts as exit code 1; configure or bypass the SHA-256 disk cache
 bb solon --strict --cache-dir .solon-cache
 bb solon --no-cache
-
-# Emit Draft 2020-12 JSON Schema for solon.json editor autocomplete & validation
-bb schema > solon.schema.json
-bb solon --print-schema
 ```
 
 See [examples/basic/solon.edn](examples/basic/solon.edn) for a complete declarative rule configuration, and run `bb solon --help` for all flags.
@@ -301,7 +297,7 @@ bb solon --commit abc1234
 bb solon --staged --strict
 ```
 
-- Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, config `:ignore`, and `--root` subdirectory scoping still apply.
+- Deleted files are excluded, renames are evaluated at their new paths, and `.gitignore`, `solon.edn :ignore`, and `--root` subdirectory scoping still apply.
 - Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
 - **Hunk-level symbol filtering:** In Git-scoped mode, symbol scopes (`:public-fn`, `:fn`, `:docstring`) automatically filter to definitions overlapping changed diff hunks rather than re-evaluating untouched functions in the same file.
 - **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure and JS/TS files (plus `tsconfig.json`/`jsconfig.json`) from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.
