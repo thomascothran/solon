@@ -1,7 +1,7 @@
 (ns tech.thomascothran.solon.core.rules
   "Pure, portable evaluation of deterministic architecture rules
-   (:forbid-requires, :module-encapsulation, :forbid-var-usages, :forbid-patterns)
-   and hybrid transitive graph rule planning + deterministic reachability propagation."
+   (:forbid-requires, :module-encapsulation, :forbid-var-usages,
+   :forbid-closed-over-locals, :forbid-patterns) and hybrid transitive graph rule planning + deterministic reachability propagation."
   (:require [clojure.string :as str]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts :as facts]
@@ -251,6 +251,76 @@
                                           (or caller-sym path) " calls " target-var "."))})))))
          vec)))
 
+(defn- within?
+  "Whether `location` starts inside `region`."
+  [region location]
+  (let [start (juxt :line :col)]
+    (and (not (neg? (compare (start location) (start region))))
+         (neg? (compare (start location) [(:end-line region) (:end-col region)])))))
+
+(defn- evaluate-forbid-closed-over-locals
+  "A matching var may only be called directly. Argument :arg to each call must
+   be written as a vector literal, and each of its items may only use locals
+   bound inside that item."
+  [rule clojure-facts matched-paths]
+  (let [{:keys [calls arg] :as check} (:check rule)
+        matched-set (set matched-paths)
+        usages-by-path (group-by :path (:local-usages clojure-facts))
+        finding
+        (fn [{:keys [path to from]} location evidence message]
+          {:rule-id (:id rule)
+           :question-id nil
+           :check-type :forbid-closed-over-locals
+           :target (cond-> {:path path
+                            :scope :file
+                            :location location}
+                     from (assoc :symbol from))
+           :severity (or (:severity rule) :fail)
+           :predicate check
+           :evidence (assoc evidence :call to)
+           :message (or (:message rule) message)})
+        matches?
+        (fn [{:keys [path to]}]
+          (and (contains? matched-set path)
+               (some #(var-matches-pattern? to %) calls)))
+        reference-finding
+        (fn [{:keys [to location] :as reference}]
+          (finding reference location
+                   {:problem :not-called-directly}
+                   (str to " is used without being called directly, "
+                        "so what is passed to it cannot be checked.")))
+        call-findings
+        (fn [{:keys [path to args] :as call}]
+          (let [{:keys [items location]} (nth args arg)]
+            (if-not items
+              [(finding call (or location (:location call))
+                        {:arg arg :problem :not-a-vector-literal}
+                        (str "Argument " arg " of " to " is not a vector written in the call, "
+                             "so the locals its items use cannot be checked."))]
+              (for [item items
+                    {:keys [location bound-at] local :name} (get usages-by-path path)
+                    :when (and (within? item location)
+                               (not (within? item bound-at)))]
+                (finding call location
+                         {:local local :bound-at bound-at}
+                         (str "Closed-over local: `" local "` is bound outside this item of the vector passed to "
+                              to "."))))))]
+    ;; One place can be reported twice: a use in a call nested in an item of
+    ;; another, or (map f xs), which clj-kondo sees as a reference and a call.
+    (->> (concat (->> (:references clojure-facts)
+                      (filter matches?)
+                      (map reference-finding))
+                 (->> (:calls clojure-facts)
+                      (filter #(and (matches? %) (< arg (count (:args %)))))
+                      (mapcat call-findings)))
+         (reduce (fn [[seen kept] finding]
+                   (let [k ((juxt :path :location) (:target finding))]
+                     (if (contains? seen k)
+                       [seen kept]
+                       [(conj seen k) (conj kept finding)])))
+                 [#{} []])
+         second)))
+
 (defn- line-starts-of
   "Return a vector of 0-based character indices where each line begins in S."
   [s]
@@ -434,8 +504,7 @@
             full-paths (if (seq all-files)
                          (->> all-files (map (comp selector/normalize-path :path)) distinct sort vec)
                          affected-paths)
-            matched-affected (vec (filter facts/supported-code-file?
-                                          (selector/select-files (:files rule) affected-paths)))
+            matched-affected (vec (facts/rule-code-paths rule affected-paths))
             ns->paths (build-ns->paths cf)
             ;; For :module-encapsulation in Git diff mode, also inspect callers in full-paths
             ;; that require a namespace/module defined in an affected file (catches moving a file private).
@@ -467,6 +536,9 @@
 
                        :forbid-var-usages
                        (evaluate-forbid-var-usages rule cf valid-paths)
+
+                       :forbid-closed-over-locals
+                       (evaluate-forbid-closed-over-locals rule cf valid-paths)
 
                        [])
             findings-by-path (group-by #(get-in % [:target :path]) findings)]

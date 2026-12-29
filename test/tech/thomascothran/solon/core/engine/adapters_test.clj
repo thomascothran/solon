@@ -9,27 +9,36 @@
             [tech.thomascothran.solon.core.engine.provider :as provider]
             [tech.thomascothran.solon.provider.mock :as mock]))
 
+(defn- request-lookup
+  [{{:keys [uid]} :state}]
+  {:bid {:request #{{:type :solon/cache-lookup :unit-id uid :state "code"}}}})
+
+(defn- await-lookup-reply
+  [{{:keys [uid]} :state}]
+  {:bid {:wait-on #{[:solon/cache-miss uid] [:solon/cache-hit uid]}}})
+
 (deftest cache-bthreads-lookup-and-store-test
   (testing "lookup misses initially with addressed event, store persists, subsequent lookup hits"
     (let [uid [:r "a.clj"]
           mem (atom {})
           driver (b/scenario
-                  [{:request #{{:type :solon/cache-lookup :unit-id uid :state "code"}}}
-                   {:wait-on #{[:solon/cache-miss uid] [:solon/cache-hit uid]}}
-                   (fn [{:keys [event]}]
+                  [request-lookup
+                   await-lookup-reply
+                   (fn [{:keys [event] {:keys [uid] :as state} :state}]
                      {:bid {:request #{{:type :solon/cache-store
                                         :unit-id uid
                                         :state "code"
                                         :answers {:q {:type :noul :noul 0.1}}}}}
-                      :state {:first-outcome (:type event)}})
-                   {:request #{{:type :solon/cache-lookup :unit-id uid :state "code"}}}
-                   {:wait-on #{[:solon/cache-miss uid] [:solon/cache-hit uid]}}
+                      :state (assoc state :first-outcome (:type event))})
+                   request-lookup
+                   await-lookup-reply
                    (fn [{:keys [event state]}]
                      {:bid {:request #{{:type ::done
                                         :terminal true
                                         :first-outcome (:first-outcome state)
                                         :second-outcome (:type event)
-                                        :answers (:answers event)}}}})])
+                                        :answers (:answers event)}}}})]
+                  {:initial-state {:uid uid}})
           terminal @(bp/execute! (into [[:driver driver]] (cache/make-noop-cache-bthreads mem))
                                  {:kill-after 5000})]
       (is (= [:solon/cache-miss uid] (:first-outcome terminal)))
@@ -47,13 +56,14 @@
                         {:ok? true}))
           handler (ai/make-handler (mock/make-mock-ai-config {:fail-on #{"ok.clj"}}))
           driver (b/scenario
-                  [{:request #{{:type :solon/check-budget :unit-id :u1 :rule rule :target {:path "boom.clj"} :state "x"}}}
+                  [(fn [{{:keys [rule]} :state}]
+                     {:bid {:request #{{:type :solon/check-budget :unit-id :u1 :rule rule :target {:path "boom.clj"} :state "x"}}}})
                    {:wait-on #{[:solon/budget-ok :u1] [:solon/budget-exceeded :u1]}}
-                   (fn [{:keys [event]}]
+                   (fn [{:keys [event] {:keys [rule] :as state} :state}]
                      {:bid {:request #{{:type :solon/check-budget :unit-id :u2 :rule rule :target {:path "ok.clj"} :state "x"}}}
-                      :state {:u1-budget event}})
+                      :state (assoc state :u1-budget event)})
                    {:wait-on #{[:solon/budget-ok :u2] [:solon/budget-exceeded :u2]}}
-                   (fn [{:keys [event state]}]
+                   (fn [{:keys [event] {:keys [rule] :as state} :state}]
                      {:bid {:request #{{:type :solon/evaluate-model
                                         :unit-id :u2
                                         :call-id :u2
@@ -69,7 +79,8 @@
                                         :terminal true
                                         :u1-budget (:u1-budget state)
                                         :u2-budget (:u2-budget state)
-                                        :u2-eval event}}}})])
+                                        :u2-eval event}}}})]
+                  {:initial-state {:rule rule}})
           terminal @(bp/execute! [[:driver driver]
                                   [:budget (provider/make-budget-check-bthread budget-fn)]]
                                  {:subscribers {:ai (io/make-subscriber! {:solon/evaluate-model handler})}

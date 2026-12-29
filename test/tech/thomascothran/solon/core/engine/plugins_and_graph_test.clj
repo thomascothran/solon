@@ -10,6 +10,7 @@
             [tech.thomascothran.solon.core.engine.orchestrator :as orchestrator]
             [tech.thomascothran.solon.core.engine.policy :as engine-policy]
             [tech.thomascothran.solon.core.engine.reporter :as engine-reporter]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.provider.mock :as mock]))
 
 ;; ---------------------------------------------------------------------------
@@ -20,8 +21,9 @@
   [facts-event]
   (b/scenario
    [{:wait-on #{:solon/extract-facts}}
-    (fn [_]
-      {:bid {:request #{(assoc facts-event :type :solon/facts-extracted)}}})]))
+    (fn [{{:keys [facts-event]} :state}]
+      {:bid {:request #{(assoc facts-event :type :solon/facts-extracted)}}})]
+   {:initial-state {:facts-event facts-event}}))
 
 (defn- make-mc-cache
   [hit-answers]
@@ -31,13 +33,14 @@
         :solon/cache-lookup
         (let [uid (:unit-id event)]
           {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}
-                 :bthreads {(keyword "mc-cache" (str state))
-                            (b/scenario [{:request #{{:type [:solon/cache-hit uid]
-                                                      :unit-id uid
-                                                      :answers hit-answers}
-                                                     {:type [:solon/cache-miss uid]
-                                                      :unit-id uid}}}])}}
-           :state (inc state)
+                 :bthreads {(keyword "mc-cache" (str (:replies state)))
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/cache-hit uid]
+                                          :unit-id uid
+                                          :answers (:hit-answers state)}
+                                         {:type [:solon/cache-miss uid]
+                                          :unit-id uid}}})}}
+           :state (update state :replies inc)
            :next-step :current})
 
         :solon/cache-store
@@ -48,7 +51,8 @@
         {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}}
          :state state
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:hit-answers hit-answers
+                    :replies 0}}))
 
 (defn- make-mc-budget
   []
@@ -58,8 +62,9 @@
         (let [uid (:unit-id event)]
           {:bid {:wait-on #{:solon/check-budget}
                  :bthreads {(keyword "mc-budget" (str state))
-                            (b/scenario [{:request #{{:type [:solon/budget-ok uid]
-                                                      :unit-id uid}}}])}}
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/budget-ok uid]
+                                          :unit-id uid}}})}}
            :state (inc state)
            :next-step :current})
         {:bid {:wait-on #{:solon/check-budget}}
@@ -73,22 +78,24 @@
    [(fn [{:keys [event state]}]
       (if (= :solon/evaluate-model (:type event))
         (let [uid (:unit-id event)
-              ans (answers-fn event)]
+              ans ((:answers-fn state) event)]
           {:bid {:wait-on #{:solon/evaluate-model}
-                 :bthreads {(keyword "mc-prov" (str state))
-                            (b/scenario [{:request #{{:type [:solon/model-evaluated uid]
-                                                      :unit-id uid
-                                                      :answers ans}
-                                                     {:type [:solon/model-failed uid]
-                                                      :unit-id uid
-                                                      :error {:type :solon/provider-error
-                                                              :message "Simulated outage"}}}}])}}
-           :state (inc state)
+                 :bthreads {(keyword "mc-prov" (str (:replies state)))
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/model-evaluated uid]
+                                          :unit-id uid
+                                          :answers ans}
+                                         {:type [:solon/model-failed uid]
+                                          :unit-id uid
+                                          :error {:type :solon/provider-error
+                                                  :message "Simulated outage"}}}})}}
+           :state (update state :replies inc)
            :next-step :current})
         {:bid {:wait-on #{:solon/evaluate-model}}
          :state state
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:answers-fn answers-fn
+                    :replies 0}}))
 
 ;; ---------------------------------------------------------------------------
 ;; Pavlov Model-Checking Suite
@@ -106,13 +113,15 @@
           (b/scenario
            [{:wait-on #{:solon/facts-extracted}
              :block #{:solon/cache-lookup}}
-            {:request #{{:type :solon/unit-skipped
-                         :unit-id uid
-                         :rule-id :semantic-rule
-                         :target {:path "src/a.clj" :scope :file}
-                         :reason :plugin-short-circuit}}
-             :block #{:solon/cache-lookup}
-             :hot true}])
+            (fn [{{:keys [uid]} :state}]
+              {:bid {:request #{{:type :solon/unit-skipped
+                                 :unit-id uid
+                                 :rule-id :semantic-rule
+                                 :target {:path "src/a.clj" :scope :file}
+                                 :reason :plugin-short-circuit}}
+                     :block #{:solon/cache-lookup}
+                     :hot true}})]
+           {:initial-state {:uid uid}})
           safety-no-model-call
           (b/scenario
            [{:wait-on #{:solon/evaluate-model}}
@@ -123,13 +132,13 @@
                               [:policy (engine-policy/make-policy-bthread)]
                               [:reporter (engine-reporter/make-reporter-bthread)]
                               [:guard-plugin short-circuit-plugin]]
-                   :environment-bthreads [[:starter (b/scenario
-                                                     [{:request #{{:type :solon/run-started
+                   :environment-bthreads [[:starter (single-bid/make-single-bid-bthread
+                                                     {:request #{{:type :solon/run-started
                                                                    :config cfg
                                                                    :root "."
                                                                    :dry-run? false
                                                                    :strict? false
-                                                                   :expected-plugin-ids #{}}}}])]
+                                                                   :expected-plugin-ids #{}}}})]
                                           [:extractor (make-mc-extractor {:files [{:path "src/a.clj" :content "(ns a)"}]})]
                                           [:cache (make-mc-cache {:impl {:type :noul :noul 0.1}})]
                                           [:budget (make-mc-budget)]
@@ -171,13 +180,13 @@
                   {:bthreads [[:orchestrator (orchestrator/make-run-orchestrator)]
                               [:policy (engine-policy/make-policy-bthread)]
                               [:reporter (engine-reporter/make-reporter-bthread)]]
-                   :environment-bthreads [[:starter (b/scenario
-                                                     [{:request #{{:type :solon/run-started
+                   :environment-bthreads [[:starter (single-bid/make-single-bid-bthread
+                                                     {:request #{{:type :solon/run-started
                                                                    :config cfg
                                                                    :root "."
                                                                    :dry-run? false
                                                                    :strict? false
-                                                                   :expected-plugin-ids #{:custom-audit}}}}])]
+                                                                   :expected-plugin-ids #{:custom-audit}}}})]
                                           [:extractor (make-mc-extractor
                                                        {:files [{:path "src/a.clj" :content "(ns a)"}]
                                                         :clojure {:namespaces [{:path "src/a.clj" :ns "a" :location {:line 1 :col 1}}]
@@ -208,8 +217,8 @@
                   {:bthreads [[:orchestrator (orchestrator/make-run-orchestrator)]
                               [:policy (engine-policy/make-policy-bthread)]
                               [:reporter (engine-reporter/make-reporter-bthread)]]
-                   :environment-bthreads [[:starter (b/scenario
-                                                     [{:request #{{:type :solon/run-started
+                   :environment-bthreads [[:starter (single-bid/make-single-bid-bthread
+                                                     {:request #{{:type :solon/run-started
                                                                    :config cfg
                                                                    :root "."
                                                                    :dry-run? false
@@ -220,7 +229,7 @@
                                                                    :root "."
                                                                    :dry-run? true
                                                                    :strict? false
-                                                                   :expected-plugin-ids #{}}}}])]
+                                                                   :expected-plugin-ids #{}}}})]
                                           [:extractor (make-mc-extractor facts-ev)]
                                           [:cache (make-mc-cache {:db {:type :noul :noul 0.95}})]
                                           [:budget (make-mc-budget)]

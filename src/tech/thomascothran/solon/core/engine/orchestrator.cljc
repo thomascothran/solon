@@ -6,6 +6,7 @@
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]
             [tech.thomascothran.solon.core.engine.graph-rule :as graph-rule]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.rules :as rules]))
 
@@ -99,13 +100,13 @@
   "Request fact extraction for the configured root, ignore patterns, required
    context specs, and derived extractor capabilities."
   [config root]
-  (b/scenario
-   [{:request #{{:type :solon/extract-facts
-                 :root root
-                 :ignore (:ignore config)
-                 :context-specs (config/required-context-specs config)
-                 :capabilities (facts/required-capabilities config)}}
-     :hot true}]))
+  (single-bid/make-single-bid-bthread
+   {:request #{{:type :solon/extract-facts
+                :root root
+                :ignore (:ignore config)
+                :context-specs (config/required-context-specs config)
+                :capabilities (facts/required-capabilities config)}}
+    :hot true}))
 
 (defn make-unit-collector-bthread
   "Wait until every expected evaluation unit AND every awaited plugin settles,
@@ -149,41 +150,42 @@
   ([config dry-run?]
    (make-unit-dispatch-bthread config dry-run? #{}))
   ([config dry-run? expected-plugin-ids]
-   (let [exp-plugins (set expected-plugin-ids)
-         dry? (boolean dry-run?)]
-     (b/scenario
-      [{:wait-on #{:solon/facts-extracted} :hot true}
-       (fn [{:keys [event]}]
-         (let [extracted-facts (cond-> {:files (:files event)
-                                        :contexts (or (:contexts event) {})}
-                                 (some? (:code event))          (assoc :code (:code event))
-                                 (some? (:clojure event))       (assoc :clojure (:clojure event))
-                                 (some? (:all-files event))     (assoc :all-files (:all-files event))
-                                 (some? (:changed-lines event)) (assoc :changed-lines (:changed-lines event)))
-               semantic-units (declarative-unit/match-rule-units (:rules config) extracted-facts)
-               det-units (rules/resolve-deterministic-units (:rules config) extracted-facts)
-               graph-plans (mapv #(rules/plan-graph-rule % extracted-facts)
-                                 (filter rules/graph-rule? (:rules config)))
-               graph-compiled (mapv #(graph-rule/make-graph-rule-bthreads % dry-run?) graph-plans)
-               all-direct-units (into (vec semantic-units) det-units)
-               direct-bthreads (into {}
-                                     (mapcat #(declarative-unit/make-declarative-unit-bthreads
-                                                (assoc % :dry-run? dry-run?))
-                                             all-direct-units))
-               graph-bthreads (apply merge {} (map :bthreads graph-compiled))
-               expected-ids (into (set (map :unit-id all-direct-units))
-                                  (mapcat :expected-ids graph-compiled))]
-           (if (and (empty? expected-ids) (empty? exp-plugins))
-             {:bid {:request #{{:type :solon/units-settled
-                                :findings []
-                                :errors []
-                                :evaluated-units []
-                                :skipped-units []}}
-                    :hot true}}
-             {:bid {:bthreads (assoc (merge direct-bthreads graph-bthreads)
-                                     ::unit-collector
-                                     (make-unit-collector-bthread expected-ids exp-plugins))}})))]
-      {:initial-state {:dry-run? dry?}}))))
+   (b/scenario
+    [{:wait-on #{:solon/facts-extracted} :hot true}
+     (fn [{:keys [event state]}]
+       (let [{:keys [config dry-run? expected-plugin-ids]} state
+             extracted-facts (cond-> {:files (:files event)
+                                      :contexts (or (:contexts event) {})}
+                               (some? (:code event))          (assoc :code (:code event))
+                               (some? (:clojure event))       (assoc :clojure (:clojure event))
+                               (some? (:all-files event))     (assoc :all-files (:all-files event))
+                               (some? (:changed-lines event)) (assoc :changed-lines (:changed-lines event)))
+             semantic-units (declarative-unit/match-rule-units (:rules config) extracted-facts)
+             det-units (rules/resolve-deterministic-units (:rules config) extracted-facts)
+             graph-plans (mapv #(rules/plan-graph-rule % extracted-facts)
+                               (filter rules/graph-rule? (:rules config)))
+             graph-compiled (mapv #(graph-rule/make-graph-rule-bthreads % dry-run?) graph-plans)
+             all-direct-units (into (vec semantic-units) det-units)
+             direct-bthreads (into {}
+                                   (mapcat #(declarative-unit/make-declarative-unit-bthreads
+                                              (assoc % :dry-run? dry-run?))
+                                           all-direct-units))
+             graph-bthreads (apply merge {} (map :bthreads graph-compiled))
+             expected-ids (into (set (map :unit-id all-direct-units))
+                                (mapcat :expected-ids graph-compiled))]
+         (if (and (empty? expected-ids) (empty? expected-plugin-ids))
+           {:bid {:request #{{:type :solon/units-settled
+                              :findings []
+                              :errors []
+                              :evaluated-units []
+                              :skipped-units []}}
+                  :hot true}}
+           {:bid {:bthreads (assoc (merge direct-bthreads graph-bthreads)
+                                   ::unit-collector
+                                   (make-unit-collector-bthread expected-ids expected-plugin-ids))}})))]
+    {:initial-state {:config config
+                     :dry-run? (boolean dry-run?)
+                     :expected-plugin-ids (set expected-plugin-ids)}})))
 
 (defn make-policy-routing-bthread
   "Wait for all units to settle, then request policy routing."
@@ -191,7 +193,7 @@
   ([strict? git-scope]
    (b/scenario
     [{:wait-on #{:solon/units-settled} :hot true}
-     (fn [{:keys [event]}]
+     (fn [{:keys [event] {:keys [strict? git-scope]} :state}]
        {:bid {:request #{(cond-> {:type :solon/route-policy
                                   :findings (:findings event)
                                   :errors (:errors event)
@@ -199,25 +201,28 @@
                                   :skipped-units (:skipped-units event)
                                   :strict? strict?}
                            git-scope (assoc :git-scope git-scope))}
-              :hot true}})])))
+              :hot true}})]
+    {:initial-state {:strict? strict?
+                     :git-scope git-scope}})))
 
 (defn make-report-and-complete-bthread
   "Wait for policy routing, request report formatting, then emit terminal :solon/run-completed."
   [config]
   (b/scenario
    [{:wait-on #{:solon/policy-routed} :hot true}
-    (fn [{:keys [event]}]
+    (fn [{:keys [event state]}]
       {:bid {:request #{{:type :solon/format-report
                          :policy-result (:policy-result event)
-                         :config config}}
+                         :config (:config state)}}
              :hot true}
-       :state {:policy-result (:policy-result event)}})
+       :state (assoc state :policy-result (:policy-result event))})
     {:wait-on #{:solon/report-formatted} :hot true}
     (fn [{:keys [event state]}]
       {:bid {:request #{{:type :solon/run-completed
                          :terminal true
                          :policy-result (:policy-result state)
-                         :report (:report event)}}}})]))
+                         :report (:report event)}}}})]
+   {:initial-state {:config config}}))
 
 (defn make-run-bthreads
   "Construct the collaborating bthreads for a single Solon run from :solon/run-started."

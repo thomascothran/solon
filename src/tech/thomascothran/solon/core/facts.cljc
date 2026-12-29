@@ -43,7 +43,7 @@
   #{:file :public-fn :fn :docstring})
 
 (def clojure-capabilities
-  #{:clojure/symbols :clojure/requires :clojure/var-usages :clojure/graph})
+  #{:clojure/symbols :clojure/requires :clojure/var-usages :clojure/locals :clojure/graph})
 
 (defn clojure-file?
   "Return true when PATH has a recognized Clojure source extension."
@@ -114,6 +114,9 @@
 
       (= :forbid-var-usages (:type check))
       (conj :clojure/var-usages)
+
+      (= :forbid-closed-over-locals (:type check))
+      (into #{:clojure/var-usages :clojure/locals})
 
       (some? graph)
       (-> (conj :clojure/graph)
@@ -193,6 +196,15 @@
                     (>= r-end start-line)))
              changed-ranges)))))
 
+(defn rule-code-paths
+  "Return the PATHS matched by RULE's :files that RULE can analyze: Clojure files
+   for :forbid-closed-over-locals, otherwise files of any registered language."
+  [rule paths]
+  (filter (if (= :forbid-closed-over-locals (get-in rule [:check :type]))
+            clojure-file?
+            lang/supported-code-file?)
+          (selector/select-files (:files rule) paths)))
+
 (defn target-paths-for-lang
   "Return the sorted vector of normalized file paths for LANG-ID to analyze.
    When any rule requires graph capabilities (or :include-all? is true), returns
@@ -207,7 +219,7 @@
        (vec (filter #(lang/lang-file? lang-id %) all-paths))
        (let [code-rules (filter #(code-capabilities? (rule-capabilities %)) rules)]
          (->> code-rules
-              (mapcat #(selector/select-files (:files %) all-paths))
+              (mapcat #(rule-code-paths % all-paths))
               (filter #(lang/lang-file? lang-id %))
               distinct
               sort
@@ -243,8 +255,7 @@
                         (set (filter lang/supported-code-file? all-paths))
                         (let [code-rules (filter #(code-capabilities? (rule-capabilities %)) rules)]
                           (->> code-rules
-                               (mapcat #(selector/select-files (:files %) all-paths))
-                               (filter lang/supported-code-file?)
+                               (mapcat #(rule-code-paths % all-paths))
                                set)))]
      (->> norm-files
           (filter #(contains? target-paths (:path %)))
@@ -323,46 +334,59 @@
   "Merge multiple normalized language fact maps into a single deterministically
    ordered code fact map."
   [& fact-maps]
-  (let [non-nil (remove nil? fact-maps)]
-    {:namespaces (->> non-nil
-                      (mapcat :namespaces)
-                      (sort-by (fn [n] [(:path n)
-                                        (get-in n [:location :line] 0)
-                                        (get-in n [:location :col] 0)
-                                        (or (:ns n) "")]))
-                      vec)
-     :requires (->> non-nil
-                    (mapcat :requires)
-                    (sort-by (fn [r] [(:path r)
-                                      (get-in r [:location :line] 0)
-                                      (get-in r [:location :col] 0)
-                                      (or (:from r) "")
-                                      (or (:to r) "")
-                                      (or (:alias r) "")]))
-                    vec)
-     :definitions (->> non-nil
-                       (mapcat :definitions)
-                       (sort-by (fn [d] [(:path d)
-                                         (get-in d [:location :line] 0)
-                                         (get-in d [:location :col] 0)
-                                         (or (:symbol d) "")]))
+  (let [non-nil (remove nil? fact-maps)
+        ;; Only extracted on request, so present only when some map has them.
+        optional (into {}
+                       (keep (fn [k]
+                               (when (some #(contains? % k) non-nil)
+                                 [k (->> non-nil
+                                         (mapcat k)
+                                         (sort-by (juxt :path
+                                                        #(get-in % [:location :line] 0)
+                                                        #(get-in % [:location :col] 0)))
+                                         vec)])))
+                       [:local-usages :calls :references])]
+    (merge
+     optional
+     {:namespaces (->> non-nil
+                       (mapcat :namespaces)
+                       (sort-by (fn [n] [(:path n)
+                                         (get-in n [:location :line] 0)
+                                         (get-in n [:location :col] 0)
+                                         (or (:ns n) "")]))
                        vec)
-     :var-usages (->> non-nil
-                      (mapcat :var-usages)
-                      (sort-by (fn [u] [(:path u)
-                                        (get-in u [:location :line] 0)
-                                        (get-in u [:location :col] 0)
-                                        (or (:from-ns u) "")
-                                        (or (:from-var u) "")
-                                        (or (:to-ns u) "")
-                                        (or (:to-var u) "")]))
-                      vec)
-     :errors (->> non-nil
-                  (mapcat :errors)
-                  (sort-by (fn [e] [(:path e)
-                                    (get-in e [:location :line] 0)
-                                    (get-in e [:location :col] 0)]))
-                  vec)}))
+      :requires (->> non-nil
+                     (mapcat :requires)
+                     (sort-by (fn [r] [(:path r)
+                                       (get-in r [:location :line] 0)
+                                       (get-in r [:location :col] 0)
+                                       (or (:from r) "")
+                                       (or (:to r) "")
+                                       (or (:alias r) "")]))
+                     vec)
+      :definitions (->> non-nil
+                        (mapcat :definitions)
+                        (sort-by (fn [d] [(:path d)
+                                          (get-in d [:location :line] 0)
+                                          (get-in d [:location :col] 0)
+                                          (or (:symbol d) "")]))
+                        vec)
+      :var-usages (->> non-nil
+                       (mapcat :var-usages)
+                       (sort-by (fn [u] [(:path u)
+                                         (get-in u [:location :line] 0)
+                                         (get-in u [:location :col] 0)
+                                         (or (:from-ns u) "")
+                                         (or (:from-var u) "")
+                                         (or (:to-ns u) "")
+                                         (or (:to-var u) "")]))
+                       vec)
+      :errors (->> non-nil
+                   (mapcat :errors)
+                   (sort-by (fn [e] [(:path e)
+                                     (get-in e [:location :line] 0)
+                                     (get-in e [:location :col] 0)]))
+                   vec)})))
 
 ;; ---------------------------------------------------------------------------
 ;; Rule-to-unit expansion

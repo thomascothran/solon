@@ -9,6 +9,7 @@
             [tech.thomascothran.solon.core.engine.orchestrator :as orchestrator]
             [tech.thomascothran.solon.core.engine.policy :as engine-policy]
             [tech.thomascothran.solon.core.engine.reporter :as engine-reporter]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.provider.mock :as mock]))
 
 (def sample-config
@@ -27,21 +28,23 @@
 
 (defn- make-mc-starter
   [cfg]
-  (b/scenario
-   [{:request #{{:type :solon/run-started :config cfg :root "." :dry-run? true :strict? false}
-                {:type :solon/run-started :config cfg :root "." :dry-run? false :strict? false}}}]))
+  (single-bid/make-single-bid-bthread
+   {:request #{{:type :solon/run-started :config cfg :root "." :dry-run? true :strict? false}
+               {:type :solon/run-started :config cfg :root "." :dry-run? false :strict? false}}}))
 
 (defn- make-mc-extractor
   [files]
   (b/scenario
-   [(fn [{:keys [event]}]
+   [(fn [{:keys [event] {:keys [files]} :state}]
       (if (= :solon/extract-facts (:type event))
         {:bid {:wait-on #{:solon/extract-facts}
                :bthreads {:mc-facts
-                          (b/scenario [{:request #{{:type :solon/facts-extracted :files files}}}])}}
+                          (single-bid/make-single-bid-bthread
+                           {:request #{{:type :solon/facts-extracted :files files}}})}}
          :next-step :current}
         {:bid {:wait-on #{:solon/extract-facts}}
-         :next-step :current}))]))
+         :next-step :current}))]
+   {:initial-state {:files files}}))
 
 (defn- make-mc-cache
   [clean-answers]
@@ -51,15 +54,17 @@
         :solon/cache-lookup
         (let [uid (:unit-id event)]
           {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}
-                 :bthreads {(keyword "mc-cache" (str state))
-                            (b/scenario [{:request #{{:type [:solon/cache-hit uid] :unit-id uid :answers clean-answers}
-                                                     {:type [:solon/cache-miss uid] :unit-id uid}}}])}}
-           :state (inc state)
+                 :bthreads {(keyword "mc-cache" (str (:replies state)))
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/cache-hit uid] :unit-id uid :answers (:clean-answers state)}
+                                         {:type [:solon/cache-miss uid] :unit-id uid}}})}}
+           :state (update state :replies inc)
            :next-step :current})
 
         {:bid {:wait-on #{:solon/cache-lookup :solon/cache-store}}
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:clean-answers clean-answers
+                    :replies 0}}))
 
 (defn- make-mc-provider
   [failing-wire-data]
@@ -69,33 +74,36 @@
         :solon/check-budget
         (let [uid (:unit-id event)]
           {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
-                 :bthreads {(keyword "mc-budget" (str state))
-                            (b/scenario [{:request #{{:type [:solon/budget-ok uid] :unit-id uid}
-                                                     {:type [:solon/budget-exceeded uid]
-                                                      :unit-id uid
-                                                      :error {:type :solon/context-budget-exceeded
-                                                              :message "Over budget"}}}}])}}
-           :state (inc state)
+                 :bthreads {(keyword "mc-budget" (str (:replies state)))
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/budget-ok uid] :unit-id uid}
+                                         {:type [:solon/budget-exceeded uid]
+                                          :unit-id uid
+                                          :error {:type :solon/context-budget-exceeded
+                                                  :message "Over budget"}}}})}}
+           :state (update state :replies inc)
            :next-step :current})
 
         :solon/evaluate-model
         {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
-               :bthreads {(keyword "mc-eval" (str state))
-                          (b/scenario [{:request #{{:type (:success-event-type event)
-                                                    :call-id (:call-id event)
-                                                    :data failing-wire-data}
-                                                   {:type (:failure-event-type event)
-                                                    :call-id (:call-id event)
-                                                    :anomaly {:cognitect.anomalies/category :cognitect.anomalies/unavailable
-                                                              :cognitect.anomalies/message "HTTP 503"
-                                                              :kind :provider-http-error
-                                                              :status 503}}}}])}}
-         :state (inc state)
+               :bthreads {(keyword "mc-eval" (str (:replies state)))
+                          (single-bid/make-single-bid-bthread
+                           {:request #{{:type (:success-event-type event)
+                                        :call-id (:call-id event)
+                                        :data (:failing-wire-data state)}
+                                       {:type (:failure-event-type event)
+                                        :call-id (:call-id event)
+                                        :anomaly {:cognitect.anomalies/category :cognitect.anomalies/unavailable
+                                                  :cognitect.anomalies/message "HTTP 503"
+                                                  :kind :provider-http-error
+                                                  :status 503}}}})}}
+         :state (update state :replies inc)
          :next-step :current}
 
         {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}}
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:failing-wire-data failing-wire-data
+                    :replies 0}}))
 
 (defn- make-safety-no-model-on-dry-run []
   (b/scenario
@@ -119,15 +127,16 @@
         wait-set (conj hit-or-exceeded :solon/evaluate-model)]
     (b/scenario
      [(fn [{:keys [event state]}]
-        (let [t (:type event)
+        (let [{:keys [hit-or-exceeded wait-set seen]} state
+              t (:type event)
               uid (:unit-id event)]
           (cond
             (contains? hit-or-exceeded t)
             {:bid {:wait-on wait-set}
-             :state (conj state uid)
+             :state (update state :seen conj uid)
              :next-step :current}
 
-            (and (= :solon/evaluate-model t) (contains? state uid))
+            (and (= :solon/evaluate-model t) (contains? seen uid))
             {:bid {:request #{{:type :invariant/model-called-after-cache-hit-or-budget-exceeded
                                :invariant-violated true
                                :unit-id uid}}}}
@@ -135,7 +144,9 @@
             :else
             {:bid {:wait-on wait-set}
              :next-step :current})))]
-     {:initial-state #{}})))
+     {:initial-state {:hit-or-exceeded hit-or-exceeded
+                      :wait-set wait-set
+                      :seen #{}}})))
 
 (defn- make-safety-fail-closed-on-error
   [unit-ids]
@@ -144,18 +155,21 @@
                                     [[:solon/budget-exceeded uid]
                                      [:solon/model-failed uid]]))
                           unit-ids)
-        wait-set (conj error-types :solon/run-completed)]
+        ;; Not :solon/run-completed: it is terminal, so a violation requested
+        ;; after it would never be selected.
+        wait-set (conj error-types :solon/policy-routed)]
     (b/scenario
      [(fn [{:keys [event state]}]
-        (let [t (:type event)]
+        (let [{:keys [error-types wait-set errored?]} state
+              t (:type event)]
           (cond
             (contains? error-types t)
             {:bid {:wait-on wait-set}
-             :state true
+             :state (assoc state :errored? true)
              :next-step :current}
 
-            (= :solon/run-completed t)
-            (if (and state (not= :fail (get-in event [:policy-result :verdict])))
+            (= :solon/policy-routed t)
+            (if (and errored? (not= :fail (get-in event [:policy-result :verdict])))
               {:bid {:request #{{:type :invariant/failed-open-despite-error
                                  :invariant-violated true
                                  :verdict (get-in event [:policy-result :verdict])}}}}
@@ -164,7 +178,9 @@
             :else
             {:bid {:wait-on wait-set}
              :next-step :current})))]
-     {:initial-state false})))
+     {:initial-state {:error-types error-types
+                      :wait-set wait-set
+                      :errored? false}})))
 
 (deftest pavlov-model-check-core-pipeline-test
   (testing "Single-unit full branching: dry-run, cache-hit, cache-miss + budget ok/exceeded + model ok/fail"

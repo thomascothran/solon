@@ -1,6 +1,7 @@
 (ns tech.thomascothran.solon.core.engine.reporter
   "Pure Pavlov bthread for formatting Solon reports."
   (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.core.report :as report]))
 
 (defn make-reporter-bthread
@@ -10,11 +11,14 @@
    (b/scenario
     [{:wait-on #{:solon/format-report}}
      (fn [{:keys [event state]}]
-       (let [formatted (format-fn (:policy-result event) {:config (:config event)})]
+       (let [{:keys [format-fn replies]} state
+             formatted (format-fn (:policy-result event) {:config (:config event)})]
          {:bid {:wait-on #{:solon/format-report}
-                :bthreads {[::report-resp state]
-                           (b/scenario [{:request #{{:type :solon/report-formatted
-                                                     :report formatted}}}])}}
-          :state (inc state)
+                :bthreads {[::report-resp replies]
+                           (single-bid/make-single-bid-bthread
+                            {:request #{{:type :solon/report-formatted
+                                         :report formatted}}})}}
+          :state (update state :replies inc)
           :next-step :current}))]
-    {:initial-state 0})))
+    {:initial-state {:format-fn format-fn
+                     :replies 0}})))

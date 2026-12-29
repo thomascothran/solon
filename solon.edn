@@ -1,0 +1,6 @@
+{:rules
+ [{:id :scenario-steps-use-state
+   :files ["src/**/*.clj" "src/**/*.cljc" "test/**/*.clj" "test/**/*.cljc"]
+   :check {:type :forbid-closed-over-locals
+           :calls ["tech.thomascothran.pavlov.bthread/scenario"]}
+   :message "Pass values in through :initial-state and read them from :state, so a bthread's data stays visible to debugging and model checking."}]}

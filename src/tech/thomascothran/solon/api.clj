@@ -475,7 +475,8 @@
                             :extractor-opts (merge extractor-opts
                                                    (into {}
                                                          (remove (comp nil? val))
-                                                         {:kondo-runner kondo-runner
+                                                         {:locals? (when (contains? capabilities :clojure/locals) true)
+                                                          :kondo-runner kondo-runner
                                                           :kondo-bin kondo-bin
                                                           :ts-runner ts-runner
                                                           :node-bin node-bin

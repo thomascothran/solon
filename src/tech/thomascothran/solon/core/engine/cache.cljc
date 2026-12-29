@@ -23,7 +23,8 @@
    Note: the default implementation here is an in-memory per-run atom holding
    the event seam open for tests and model checking; persistent content-hash
    storage plugs into these same events."
-  (:require [tech.thomascothran.pavlov.bthread :as b]))
+  (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]))
 
 (defn make-lookup-bthread
   "Handle :solon/cache-lookup against an in-memory cache atom, replying with
@@ -32,30 +33,33 @@
   (b/scenario
    [{:wait-on #{:solon/cache-lookup}}
     (fn [{:keys [event state]}]
-      (let [uid (:unit-id event)
+      (let [{:keys [mem-atom replies]} state
+            uid (:unit-id event)
             cached (get @mem-atom [uid (:state event) (:context event)])]
         {:bid {:wait-on #{:solon/cache-lookup}
-               :bthreads {[::lookup-resp state]
-                          (b/scenario
-                           [(if cached
-                              {:request #{{:type [:solon/cache-hit uid]
-                                           :unit-id uid
-                                           :answers cached}}}
-                              {:request #{{:type [:solon/cache-miss uid]
-                                           :unit-id uid}}})])}}
-         :state (inc state)
+               :bthreads {[::lookup-resp replies]
+                          (single-bid/make-single-bid-bthread
+                           (if cached
+                             {:request #{{:type [:solon/cache-hit uid]
+                                          :unit-id uid
+                                          :answers cached}}}
+                             {:request #{{:type [:solon/cache-miss uid]
+                                          :unit-id uid}}}))}}
+         :state (update state :replies inc)
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:mem-atom mem-atom
+                    :replies 0}}))
 
 (defn make-store-bthread
   "Handle :solon/cache-store by writing answers into an in-memory cache atom."
   [mem-atom]
   (b/scenario
    [{:wait-on #{:solon/cache-store}}
-    (fn [{:keys [event]}]
+    (fn [{:keys [event] {:keys [mem-atom]} :state}]
       (swap! mem-atom assoc [(:unit-id event) (:state event) (:context event)] (:answers event))
       {:bid {:wait-on #{:solon/cache-store}}
-       :next-step :current})]))
+       :next-step :current})]
+   {:initial-state {:mem-atom mem-atom}}))
 
 (defn make-noop-cache-bthreads
   "Return the pair of in-memory cache bthreads (lookup + store)."
@@ -70,5 +74,6 @@
   ([] (make-noop-cache-bthread (atom {})))
   ([mem-atom]
    (b/scenario
-    [(fn [_]
-       {:bid {:bthreads (into {} (make-noop-cache-bthreads mem-atom))}})])))
+    [(fn [{{:keys [mem-atom]} :state}]
+       {:bid {:bthreads (into {} (make-noop-cache-bthreads mem-atom))}})]
+    {:initial-state {:mem-atom mem-atom}})))

@@ -560,7 +560,7 @@
   [{:keys [id plugin-config]}]
   (tech.thomascothran.pavlov.bthread/scenario
    [{:wait-on #{:solon/facts-extracted} :hot true}
-    (fn [{:keys [event]}]
+    (fn [{:keys [event] {:keys [id plugin-config]} :state}]
       (let [paths (mapv :path (:files event))]
         {:bid {:request #{{:type :solon/plugin-completed
                            :plugin-id id
@@ -570,7 +570,8 @@
                                          :severity (or (:severity plugin-config) :warn)
                                          :message (or (:message plugin-config) "Plugin audit finding")}]
                                        [])}}
-               :hot true}}))]))
+               :hot true}}))]
+   {:initial-state {:id id :plugin-config plugin-config}}))
 
 (defn sample-solon-edn-policy
   "Sample custom policy router referenced by qualified symbol from solon.edn."
@@ -617,6 +618,168 @@
             (is (= "app.domain.ledger.core/post"
                    (get-in (first (:no-eval by-rule)) [:target :symbol])))
             (is (str/includes? (:report res) "domain-encapsulation / :module-encapsulation")))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(defn- closed-over
+  "The locals that `:forbid-closed-over-locals` reports for `body`, in order, in
+  a project with `kondo-config`, or none when nil."
+  ([body] (closed-over body nil))
+  ([body {:keys [path kondo-config check] :or {path "src/app/a.clj"}}]
+   (let [tmp (fs/create-temp-dir {:prefix "solon-closed-over-"})
+         write-f (fn [rel content]
+                   (let [p (fs/path tmp rel)]
+                     (fs/create-dirs (fs/parent p))
+                     (spit (str p) content)))]
+     (try
+       (write-f path (str "(ns app.a (:require [app.bthread :as b]))\n" body))
+       (when kondo-config
+         (write-f ".clj-kondo/config.edn" (pr-str kondo-config)))
+       (->> (api/check! {:root (str tmp)
+                         :config {:rules [{:id :own-locals :files ["src/**"]
+                                           :check (merge {:type :forbid-closed-over-locals
+                                                          :calls ["app.bthread/scenario"]}
+                                                         check)}]}})
+            :policy-result :findings
+            (mapv #(or (get-in % [:evidence :local])
+                       (get-in % [:evidence :problem]))))
+       (finally
+         (fs/delete-tree tmp))))))
+
+(deftest forbid-closed-over-locals-test
+  (testing "reports a local bound outside the item"
+    (doseq [[description expected body]
+            [["in a literal" ["fact"]
+              "(defn f [fact] (b/scenario [{:request #{{:type :saved :fact fact}}}]))"]
+             ["in a function, even for a constant" ["table"]
+              "(defn f [] (let [table 1] (b/scenario [{:wait-on #{:a}} (fn [_] {:bid table})])))"]
+             ["in an anonymous function literal" ["n"]
+              "(defn f [n] (b/scenario [#(assoc % :n n)]))"]
+             ["when it is called" ["g"]
+              "(defn f [g] (b/scenario [(fn [_] {:bid (g)})]))"]
+             ["in an :or default" ["fact"]
+              "(defn f [fact] (b/scenario [(fn [{:keys [state] :or {state fact}}] {:bid state})]))"]
+             ["in the init of a binding that then shadows it" ["fact"]
+              "(defn f [fact] (b/scenario [(fn [_] (let [fact fact] {:bid fact}))]))"]
+             ["bound by a step around a nested scenario, once" ["event"]
+              "(defn f [] (b/scenario [(fn [{:keys [event]}] (b/scenario [{:request #{event}}]))]))"]]]
+      (testing description
+        (is (= expected (closed-over body))))))
+
+  (testing "reports an argument that is not a vector in the call"
+    (doseq [[description body]
+            [["a local" "(defn f [steps] (b/scenario steps))"]
+             ["a top-level var" "(def steps []) (defn f [] (b/scenario steps {}))"]
+             ["a computed vector" "(defn f [x] (b/scenario (into [] x)))"]
+             ["one that a macro moves into place" "(defn f [x] (-> x (b/scenario {:until [1]})))"]
+             ["one that a macro passes to the bare name" "(defn f [x] (-> x b/scenario))"]]]
+      (testing description
+        (is (= [:not-a-vector-literal] (closed-over body))))))
+
+  (testing "reports a mention that is not a direct call, once"
+    (doseq [body ["(defn f [args] (apply b/scenario args))"
+                  "(defn f [steps] (partial b/scenario steps))"
+                  "(defn f [xs] (map b/scenario xs))"
+                  "(defn f [steps] (let [s b/scenario] (s steps)))"
+                  "(defn f [args] (apply #'b/scenario args))"
+                  "(def s b/scenario)"]]
+      (testing body
+        (is (= [:not-called-directly] (closed-over body))))))
+
+  (testing "a :refer is not a mention, but a use of what it refers is"
+    (let [refer-ns "(ns app.c\n  (:require [app.bthread\n             :refer [scenario]]))\n"]
+      (is (= [] (closed-over (str refer-ns "(defn f [] (scenario [{:wait-on 1}]))"))))
+      (is (= [:not-called-directly]
+             (closed-over (str refer-ns "(defn f [args] (apply scenario args))"))))
+      (is (= [] (closed-over "(require '[app.bthread :refer [scenario]])")))))
+
+  (testing "accepts"
+    (doseq [[description body]
+            [["the item's own locals, under the same name"
+              "(defn f [fact] (b/scenario [(fn [{{:keys [fact]} :state}] {:bid fact})] {:initial-state {:fact fact}}))"]
+             ["let, for, and nested functions"
+              "(defn f [x y] (b/scenario [(fn [{x :state}] (let [y x] (for [z y] ((fn [y] [x y]) z))))]))"]
+             ["top-level vars" "(def busy 1) (defn f [] (b/scenario [{:block busy}]))"]
+             ["a top-level function's name" "(defn step [_]) (defn f [] (b/scenario [step]))"]
+             ["a call without the argument" "(defn f [] (b/scenario))"]
+             ["other arguments" "(defn f [stop] (b/scenario [{:wait-on 1}] {:until #{stop} :v [stop]}))"]
+             ["other calls" "(defn f [x] (b/other [x]))"]]]
+      (testing description
+        (is (= [] (closed-over body))))))
+
+  (testing ":arg selects the argument"
+    (is (= ["b"] (closed-over "(defn f [a b] (b/scenario [a] [b]))" {:check {:arg 1}}))))
+
+  (testing ".cljc uses are reported once, in reader conditionals too"
+    (is (= ["a" "b" "c"]
+           (closed-over "(defn f [a b c] (b/scenario [{:x a} #?(:clj {:x b}) #?@(:cljs [{:x c}])]))"
+                        {:path "src/app/a.cljc"}))))
+
+  (testing "a vector in each branch of a reader conditional is checked"
+    (is (= ["a"]
+           (closed-over "(defn f [a] (b/scenario #?(:clj [{:x a}] :cljs [{:x 1}])))"
+                        {:path "src/app/a.cljc"}))))
+
+  (testing "a finding names the enclosing var and where the local is used and bound"
+    (let [facts-check (fn [res] (first (get-in res [:policy-result :findings])))
+          tmp (fs/create-temp-dir {:prefix "solon-closed-over-"})]
+      (try
+        (spit (str (fs/path tmp "a.clj"))
+              "(ns a (:require [app.bthread :as b]))\n(defn f [fact]\n  (b/scenario [fact]))\n")
+        (let [{:keys [target evidence]}
+              (facts-check
+               (api/check! {:root (str tmp)
+                            :config {:rules [{:id :own-locals :files ["a.clj"]
+                                              :check {:type :forbid-closed-over-locals
+                                                      :calls ["app.bthread/scenario"]}}]}}))]
+          (is (= "a/f" (:symbol target)))
+          (is (= [3 16] ((juxt :line :col) (:location target))))
+          (is (= [2 10] ((juxt :line :col) (:bound-at evidence)))))
+        (finally
+          (fs/delete-tree tmp)))))
+
+  (testing "does not depend on the project's linter settings"
+    (is (= ["fact"]
+           (closed-over "(defn f [fact] (b/scenario [{:x fact}]))"
+                        {:kondo-config {:linters ^:replace {}}})))))
+
+(deftest forbid-closed-over-locals-mixed-languages-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-closed-over-mixed-"})
+        java-calls (atom 0)
+        locals-rule {:id :own-locals :files ["src/**"]
+                     :check {:type :forbid-closed-over-locals
+                             :calls ["app.bthread/scenario"]}}
+        check (fn [rules]
+                (reset! java-calls 0)
+                (api/check! {:root (str tmp)
+                             :config {:rules rules}
+                             :extractors {:java (fn [_]
+                                                  (swap! java-calls inc)
+                                                  {:namespaces [] :requires [] :definitions []
+                                                   :var-usages [] :errors []})}}))
+        locals (fn [res]
+                 (->> res :policy-result :findings
+                      (filter #(= :own-locals (:rule-id %)))
+                      (mapv #(or (get-in % [:evidence :local])
+                                 (get-in % [:evidence :problem])))))]
+    (try
+      (fs/create-dirs (fs/path tmp "src"))
+      (spit (str (fs/path tmp "src/a.clj"))
+            "(ns a (:require [app.bthread :as b]))\\n(defn f [fact] (b/scenario [fact]))\\n(defn g [xs] (apply b/scenario xs))\\n")
+      (spit (str (fs/path tmp "src/App.java")) "public class App {}\\n")
+
+      (testing "files in other languages are skipped without running their extractor"
+        (let [res (check [locals-rule])]
+          (is (= #{"fact" :not-called-directly} (set (locals res))))
+          (is (zero? @java-calls))
+          (is (not (str/includes? (pr-str res) "App.java")))))
+
+      (testing "findings survive merging with another language's facts"
+        (let [res (check [locals-rule
+                          {:id :no-eval :files ["src/**"]
+                           :check {:type :forbid-var-usages :forbid ["clojure.core/eval"]}}])]
+          (is (= 1 @java-calls))
+          (is (= #{"fact" :not-called-directly} (set (locals res))))))
       (finally
         (fs/delete-tree tmp)))))
 

@@ -1,7 +1,8 @@
 (ns tech.thomascothran.solon.core.engine.extractor
   "Host-adapter Pavlov bthread bridging :solon/extract-facts to codebase
    fact extraction."
-  (:require [tech.thomascothran.pavlov.bthread :as b]))
+  (:require [tech.thomascothran.pavlov.bthread :as b]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]))
 
 (defn make-extractor-bthread
   "Host-adapter bthread handling :solon/extract-facts using an injected extract-fn.
@@ -11,7 +12,8 @@
   (b/scenario
    [{:wait-on #{:solon/extract-facts}}
     (fn [{:keys [event state]}]
-      (let [req (cond-> {:root (:root event)
+      (let [{:keys [extract-fn replies]} state
+            req (cond-> {:root (:root event)
                          :ignore (:ignore event)
                          :context-specs (:context-specs event)}
                   (contains? event :capabilities)
@@ -31,8 +33,9 @@
                            (some? all-files)     (assoc :all-files all-files)
                            (some? changed-lines) (assoc :changed-lines changed-lines))]
         {:bid {:wait-on #{:solon/extract-facts}
-               :bthreads {[::facts-resp state]
-                          (b/scenario [{:request #{extracted-ev}}])}}
-         :state (inc state)
+               :bthreads {[::facts-resp replies]
+                          (single-bid/make-single-bid-bthread {:request #{extracted-ev}})}}
+         :state (update state :replies inc)
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:extract-fn extract-fn
+                    :replies 0}}))

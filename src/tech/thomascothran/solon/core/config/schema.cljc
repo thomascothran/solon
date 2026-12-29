@@ -189,6 +189,10 @@
                               [:type [:= :forbid-var-usages]]
                               [:forbid non-empty-non-blanks]
                               [:allow {:optional true} non-blanks]]]
+         [:forbid-closed-over-locals [:map (mp {:description "Deterministic check (Clojure files only) that each item of a vector argument uses only locals bound inside that item."})
+                                      [:type [:= :forbid-closed-over-locals]]
+                                      [:calls non-empty-non-blanks]
+                                      [:arg {:optional true} [:int {:min 0}]]]]
          [:forbid-patterns [:map (mp {:description "Deterministic regex pattern check."})
                             [:type [:= :forbid-patterns]]
                             [:forbid non-empty-non-blanks]

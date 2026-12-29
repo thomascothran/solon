@@ -3,7 +3,8 @@
             [tech.thomascothran.pavlov.bthread :as b]
             [tech.thomascothran.pavlov.model.check :as check]
             [tech.thomascothran.solon.core.config :as config]
-            [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]))
+            [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]))
 
 (def sample-rule
   (-> (config/resolve-config
@@ -33,15 +34,16 @@
    [{:wait-on #{:solon/unit-evaluated :solon/unit-skipped :solon/unit-failed}
      :hot true}
     (fn [{:keys [event state]}]
-      (let [next-settled (conj state (:unit-id event))]
-        (if (= next-settled expected-ids)
+      (let [next-state (update state :settled conj (:unit-id event))]
+        (if (= (:settled next-state) (:expected-ids next-state))
           {:bid {:request #{{:type ::all-units-settled :terminal true}}}
-           :state next-settled}
+           :state next-state}
           {:bid {:wait-on #{:solon/unit-evaluated :solon/unit-skipped :solon/unit-failed}
                  :hot true}
-           :state next-settled
+           :state next-state
            :next-step :current})))]
-   {:initial-state #{}}))
+   {:initial-state {:expected-ids expected-ids
+                    :settled #{}}}))
 
 (defn- make-env-cache
   [answers]
@@ -50,12 +52,14 @@
     (fn [{:keys [event state]}]
       (let [uid (:unit-id event)]
         {:bid {:wait-on #{:solon/cache-lookup}
-               :bthreads {[::env-cache state]
-                          (b/scenario [{:request #{{:type [:solon/cache-hit uid] :unit-id uid :answers answers}
-                                                   {:type [:solon/cache-miss uid] :unit-id uid}}}])}}
-         :state (inc state)
+               :bthreads {[::env-cache (:replies state)]
+                          (single-bid/make-single-bid-bthread
+                           {:request #{{:type [:solon/cache-hit uid] :unit-id uid :answers (:answers state)}
+                                       {:type [:solon/cache-miss uid] :unit-id uid}}})}}
+         :state (update state :replies inc)
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:answers answers
+                    :replies 0}}))
 
 (defn- make-env-provider
   [wire-data]
@@ -66,29 +70,32 @@
         (case (:type event)
           :solon/check-budget
           {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
-                 :bthreads {[::env-budget state]
-                            (b/scenario [{:request #{{:type [:solon/budget-ok uid] :unit-id uid}
-                                                     {:type [:solon/budget-exceeded uid]
-                                                      :unit-id uid
-                                                      :error {:message "Over budget"}}}}])}}
-           :state (inc state)
+                 :bthreads {[::env-budget (:replies state)]
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type [:solon/budget-ok uid] :unit-id uid}
+                                         {:type [:solon/budget-exceeded uid]
+                                          :unit-id uid
+                                          :error {:message "Over budget"}}}})}}
+           :state (update state :replies inc)
            :next-step :current}
 
           :solon/evaluate-model
           {:bid {:wait-on #{:solon/check-budget :solon/evaluate-model}
-                 :bthreads {[::env-eval state]
-                            (b/scenario [{:request #{{:type (:success-event-type event)
-                                                      :call-id (:call-id event)
-                                                      :data wire-data}
-                                                     {:type (:failure-event-type event)
-                                                      :call-id (:call-id event)
-                                                      :anomaly {:cognitect.anomalies/category :cognitect.anomalies/unavailable
-                                                                :cognitect.anomalies/message "HTTP 503"
-                                                                :kind :provider-http-error
-                                                                :status 503}}}}])}}
-           :state (inc state)
+                 :bthreads {[::env-eval (:replies state)]
+                            (single-bid/make-single-bid-bthread
+                             {:request #{{:type (:success-event-type event)
+                                          :call-id (:call-id event)
+                                          :data (:wire-data state)}
+                                         {:type (:failure-event-type event)
+                                          :call-id (:call-id event)
+                                          :anomaly {:cognitect.anomalies/category :cognitect.anomalies/unavailable
+                                                    :cognitect.anomalies/message "HTTP 503"
+                                                    :kind :provider-http-error
+                                                    :status 503}}}})}}
+           :state (update state :replies inc)
            :next-step :current})))]
-   {:initial-state 0}))
+   {:initial-state {:wire-data wire-data
+                    :replies 0}}))
 
 (defn- make-safety-single-settlement-per-unit []
   (b/scenario
@@ -109,12 +116,14 @@
   (let [eval-types (set (map (fn [uid] [:solon/model-evaluated uid]) unit-ids))
         wait-set (conj eval-types :solon/cache-store)]
     (b/scenario
-     [{:wait-on wait-set}
+     [(fn [{{:keys [wait-set]} :state}]
+        {:bid {:wait-on wait-set}})
       (fn [{:keys [event state]}]
-        (let [t (:type event)]
+        (let [{:keys [wait-set evaluated]} state
+              t (:type event)]
           (if (= :solon/cache-store t)
             (let [uid (:unit-id event)]
-              (if (contains? state uid)
+              (if (contains? evaluated uid)
                 {:bid {:wait-on wait-set}
                  :state state
                  :next-step :current}
@@ -123,9 +132,10 @@
                                    :unit-id uid}}}}))
             (let [uid (:call-id event)]
               {:bid {:wait-on wait-set}
-               :state (conj state uid)
+               :state (update state :evaluated conj uid)
                :next-step :current}))))]
-     {:initial-state #{}})))
+     {:initial-state {:wait-set wait-set
+                      :evaluated #{}}})))
 
 (defn- make-safety-no-cache-or-model-events []
   (b/scenario

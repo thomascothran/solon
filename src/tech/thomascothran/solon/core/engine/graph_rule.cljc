@@ -5,6 +5,7 @@
    boundary findings with shortest dependency traces."
   (:require [tech.thomascothran.pavlov.bthread :as b]
             [tech.thomascothran.solon.core.engine.declarative-unit :as declarative-unit]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
             [tech.thomascothran.solon.core.rules :as rules]))
 
 (defn make-graph-propagator-bthread
@@ -17,24 +18,24 @@
                         :scope (:scope rule)}]
     (cond
       dry-run?
-      (b/scenario
-       [{:request #{{:type :solon/unit-skipped
-                     :unit-id summary-unit-id
-                     :rule-id rule-id
-                     :target summary-target
-                     :reason :dry-run}}
-         :hot true}])
+      (single-bid/make-single-bid-bthread
+       {:request #{{:type :solon/unit-skipped
+                    :unit-id summary-unit-id
+                    :rule-id rule-id
+                    :target summary-target
+                    :reason :dry-run}}
+        :hot true})
 
       (empty? leaf-units)
-      (b/scenario
-       [{:request #{{:type :solon/unit-evaluated
-                     :unit-id summary-unit-id
-                     :rule-id rule-id
-                     :target summary-target
-                     :cached? false
-                     :graph-propagation? true
-                     :findings []}}
-         :hot true}])
+      (single-bid/make-single-bid-bthread
+       {:request #{{:type :solon/unit-evaluated
+                    :unit-id summary-unit-id
+                    :rule-id rule-id
+                    :target summary-target
+                    :cached? false
+                    :graph-propagation? true
+                    :findings []}}
+        :hot true})
 
       :else
       (let [uid->node-id (into {} (map (fn [u] [(:unit-id u) (:leaf-node-id u)])) leaf-units)
@@ -43,7 +44,8 @@
          [{:wait-on #{:solon/unit-evaluated :solon/unit-skipped :solon/unit-failed}
            :hot true}
           (fn [{:keys [event state]}]
-            (let [uid (:unit-id event)]
+            (let [{:keys [plan summary-target uid->node-id expected-uids]} state
+                  uid (:unit-id event)]
               (if-not (contains? expected-uids uid)
                 {:bid {:wait-on #{:solon/unit-evaluated :solon/unit-skipped :solon/unit-failed}
                        :hot true}
@@ -56,13 +58,14 @@
                                             {:findings (vec (or (:findings event) []))
                                              :answers (:answers event)})
                                      (:leaf-results state))
-                      next-state {:settled next-settled
-                                  :leaf-results next-results}]
+                      next-state (assoc state
+                                        :settled next-settled
+                                        :leaf-results next-results)]
                   (if (= next-settled expected-uids)
                     (let [propagated (rules/propagate-graph-rule plan next-results)]
                       {:bid {:request #{{:type :solon/unit-evaluated
-                                         :unit-id summary-unit-id
-                                         :rule-id rule-id
+                                         :unit-id (:summary-unit-id plan)
+                                         :rule-id (:id (:rule plan))
                                          :target summary-target
                                          :cached? false
                                          :graph-propagation? true
@@ -73,7 +76,11 @@
                            :hot true}
                      :state next-state
                      :next-step :current})))))]
-         {:initial-state {:settled #{}
+         {:initial-state {:plan plan
+                          :summary-target summary-target
+                          :uid->node-id uid->node-id
+                          :expected-uids expected-uids
+                          :settled #{}
                           :leaf-results {}}})))))
 
 (defn make-graph-rule-bthreads

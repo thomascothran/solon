@@ -19,7 +19,8 @@
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [tech.thomascothran.pavlov.bthread :as b]
-            [tech.thomascothran.solon.core.decisions :as decisions])
+            [tech.thomascothran.solon.core.decisions :as decisions]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid])
   (:import [java.security MessageDigest]))
 
 (def cache-version 2)
@@ -120,7 +121,8 @@
   (b/scenario
    [{:wait-on #{:solon/cache-lookup}}
     (fn [{:keys [event state]}]
-      (let [uid (:unit-id event)
+      (let [{:keys [cache-dir provider model replies]} state
+            uid (:unit-id event)
             rule (:rule event)
             k (try
                 (cache-key {:rule rule
@@ -132,25 +134,29 @@
                 (catch Exception _ nil))
             cached (when k (read-entry cache-dir k rule))]
         {:bid {:wait-on #{:solon/cache-lookup}
-               :bthreads {[::lookup-resp state]
-                          (b/scenario
-                           [(if cached
-                              {:request #{{:type [:solon/cache-hit uid]
-                                           :unit-id uid
-                                           :answers cached}}}
-                              {:request #{{:type [:solon/cache-miss uid]
-                                           :unit-id uid}}})])}}
-         :state (inc state)
+               :bthreads {[::lookup-resp replies]
+                          (single-bid/make-single-bid-bthread
+                           (if cached
+                             {:request #{{:type [:solon/cache-hit uid]
+                                          :unit-id uid
+                                          :answers cached}}}
+                             {:request #{{:type [:solon/cache-miss uid]
+                                          :unit-id uid}}}))}}
+         :state (update state :replies inc)
          :next-step :current}))]
-   {:initial-state 0}))
+   {:initial-state {:cache-dir cache-dir
+                    :provider provider
+                    :model model
+                    :replies 0}}))
 
 (defn make-store-bthread
   "Disk-backed :solon/cache-store bthread persisting answers by SHA-256 content key."
   [{:keys [cache-dir provider model]}]
   (b/scenario
    [{:wait-on #{:solon/cache-store}}
-    (fn [{:keys [event]}]
-      (let [rule (:rule event)
+    (fn [{:keys [event state]}]
+      (let [{:keys [cache-dir provider model]} state
+            rule (:rule event)
             target (:target event)
             k (try
                 (cache-key {:rule rule
@@ -168,7 +174,10 @@
                                    :target target
                                    :answers (:answers event)})))
       {:bid {:wait-on #{:solon/cache-store}}
-       :next-step :current})]))
+       :next-step :current})]
+   {:initial-state {:cache-dir cache-dir
+                    :provider provider
+                    :model model}}))
 
 (defn make-fs-cache-bthreads
   "Return the pair of disk-backed cache bthreads (lookup + store)."
@@ -181,5 +190,6 @@
    Plugs directly into core.engine/run! via :cache-bthread."
   [opts]
   (b/scenario
-   [(fn [_]
-      {:bid {:bthreads (into {} (make-fs-cache-bthreads opts))}})]))
+   [(fn [{:keys [state]}]
+      {:bid {:bthreads (into {} (make-fs-cache-bthreads state))}})]
+   {:initial-state opts}))

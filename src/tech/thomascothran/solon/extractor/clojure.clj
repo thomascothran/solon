@@ -27,6 +27,9 @@
               :namespace-usages true}
    :output {:format :edn}})
 
+(def ^:private locals-analysis-config
+  (assoc-in analysis-config [:analysis :locals] true))
+
 (defn- str-node?
   [x]
   (and (map? x)
@@ -192,11 +195,54 @@
              (:doc doc-info) (assoc :doc (:doc doc-info))
              (:doc-location doc-info) (assoc :doc-location (:doc-location doc-info)))])))))
 
+(defn- child-forms
+  [form]
+  (cond
+    (reader-conditional? form) (take-nth 2 (rest (:form form)))
+    (str-node? form) nil
+    (map? form) (mapcat identity form)
+    (coll? form) (seq form)))
+
+(defn- item-locations
+  "Where each item of a vector literal is, with reader conditionals replaced by
+   what they select."
+  [items]
+  (mapcat (fn [item]
+            (if (reader-conditional? item)
+              (let [branches (child-forms item)]
+                (item-locations (if (:splicing? item)
+                                  (mapcat #(if (sequential? %) % [%]) branches)
+                                  branches)))
+              (when-let [location (loc->location (::loc (meta item)))]
+                [location])))
+          items))
+
+(defn- inspect-arg
+  "Where an argument is, and, when it is written as a vector literal, where the
+   vector's :items are. A reader conditional is one when every branch is."
+  [arg]
+  (let [branches (if (reader-conditional? arg) (child-forms arg) [arg])
+        location (loc->location (::loc (meta arg)))]
+    (cond-> {}
+      location (assoc :location location)
+      (every? vector? branches) (assoc :items (vec (mapcat item-locations branches))))))
+
+(defn- inspect-call-args
+  "The arguments of each call, in order: {[line col] [{:location :items} ...]},
+   by where the name of what is called starts."
+  [forms]
+  (into {}
+        (keep (fn [form]
+                (when (and (seq? form) (symbol? (first form)))
+                  (when-let [{:keys [line col]} (loc->location (::loc (meta (first form))))]
+                    [[line col] (mapv inspect-arg (rest form))]))))
+        (mapcat #(tree-seq (constantly true) child-forms %) forms)))
+
 (defn inspect-file-forms
   "Parse a Clojure source string using edamame and extract top-level namespace
    and definition AST metadata (exact docstring literal locations, (def f (fn ...))
    detection, and metadata). Returns {:namespaces {[line col] ...}
-   :definitions {[line col] ...}} or {:error {:type :solon/parse-error ...}}."
+   :definitions {[line col] ...} :call-args {[line col] ...}} or {:error {:type :solon/parse-error ...}}."
   [path content]
   (let [norm-path (selector/normalize-path path)]
     (try
@@ -238,7 +284,7 @@
                    (assoc-in acc [:definitions k] v)
                    acc)))
              acc))
-         {:namespaces {} :definitions {}}
+         {:namespaces {} :definitions {} :call-args (inspect-call-args parsed)}
          top-forms))
       (catch Exception e
         (let [data (ex-data e)
@@ -322,10 +368,13 @@
                       (assoc m :path (relativize-filename tmp-prefixes f))
                       m))
         analysis (:analysis kondo-res)]
-    {:analysis {:namespace-definitions (mapv fix-entry (:namespace-definitions analysis))
-                :namespace-usages      (mapv fix-entry (:namespace-usages analysis))
-                :var-definitions       (mapv fix-entry (:var-definitions analysis))
-                :var-usages            (mapv fix-entry (:var-usages analysis))}
+    {:analysis (cond-> {:namespace-definitions (mapv fix-entry (:namespace-definitions analysis))
+                        :namespace-usages      (mapv fix-entry (:namespace-usages analysis))
+                        :var-definitions       (mapv fix-entry (:var-definitions analysis))
+                        :var-usages            (mapv fix-entry (:var-usages analysis))}
+                 (:locals analysis)
+                 (assoc :locals       (mapv fix-entry (:locals analysis))
+                        :local-usages (mapv fix-entry (:local-usages analysis))))
      :findings (mapv fix-entry (:findings kondo-res))}))
 
 (defn run-clj-kondo
@@ -337,8 +386,9 @@
    - :files        sequence of {:path :content}
    - :root         optional project root (honors <root>/.clj-kondo if present)
    - :kondo-runner optional custom fn (fn [{:keys [lint config config-dir]}] -> kondo-map)
-   - :kondo-bin    optional clj-kondo executable name/path (default \"clj-kondo\")"
-  [{:keys [files root kondo-runner kondo-bin]}]
+   - :kondo-bin    optional clj-kondo executable name/path (default \"clj-kondo\")
+   - :locals?      whether to analyze locals too"
+  [{:keys [files root kondo-runner kondo-bin locals?]}]
   (if (empty? files)
     {:analysis {:namespace-definitions []
                 :namespace-usages []
@@ -363,7 +413,7 @@
                                         (if (str/ends-with? s "/") s (str s "/"))))
                                 vec)
               run-opts (cond-> {:lint [tmp-str]
-                                :config analysis-config}
+                                :config (if locals? locals-analysis-config analysis-config)}
                          config-dir (assoc :config-dir config-dir))
               raw-res (cond
                         kondo-runner
@@ -383,7 +433,7 @@
   "Extract normalized :clojure facts from a sequence of file maps {:path :content}.
    Non-Clojure files are ignored. Returns the canonical code fact map produced by
    core.facts.clojure/normalize-clojure-analysis."
-  [{:keys [files root kondo-runner kondo-bin]}]
+  [{:keys [files root kondo-runner kondo-bin locals?]}]
   (let [clj-files (->> files
                        (map #(update % :path selector/normalize-path))
                        (filter #(lang/lang-file? :clojure (:path %)))
@@ -398,7 +448,8 @@
             (run-clj-kondo {:files clj-files
                             :root root
                             :kondo-runner kondo-runner
-                            :kondo-bin kondo-bin})]
+                            :kondo-bin kondo-bin
+                            :locals? locals?})]
         (facts-clj/normalize-clojure-analysis
          {:files clj-files
           :analysis analysis

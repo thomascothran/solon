@@ -13,7 +13,8 @@
 (def valid-compare-ops #{:>= :> :<= :< := :!=})
 (def valid-logic-ops #{:and :or :not})
 (def valid-severities #{:warn :fail})
-(def valid-check-types #{:forbid-requires :module-encapsulation :forbid-var-usages :forbid-patterns})
+(def valid-check-types #{:forbid-requires :module-encapsulation :forbid-var-usages
+                         :forbid-closed-over-locals :forbid-patterns})
 (def valid-graph-edges #{:require :call})
 (def valid-graph-propagate #{:all :fail-only})
 
@@ -596,6 +597,23 @@
             {:check (cond-> {:type :forbid-var-usages
                              :forbid (vec (or (:forbid check) []))}
                       (seq (:allow check)) (assoc :allow (vec (:allow check))))
+             :errors errs})
+
+          :forbid-closed-over-locals
+          (let [unknown (remove #{:type :calls :arg} (keys check))
+                arg (get check :arg 0)
+                errs (cond-> []
+                       (seq unknown)
+                       (conj (str label " :check has unknown keys: " (pr-str (vec unknown))))
+
+                       (not (non-empty-pattern-seq? (:calls check)))
+                       (conj (str label " :forbid-closed-over-locals requires a non-empty :calls vector of var pattern strings"))
+
+                       (not (and (integer? arg) (not (neg? arg))))
+                       (conj (str label " :arg must be a non-negative integer")))]
+            {:check {:type :forbid-closed-over-locals
+                     :calls (vec (or (:calls check) []))
+                     :arg arg}
              :errors errs})
 
           :forbid-patterns

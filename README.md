@@ -155,6 +155,14 @@ Create a `solon.edn` file at your project root. A single configuration can combi
    :check {:type :forbid-var-usages
            :forbid ["clojure.core/eval" "clojure.core/with-redefs"]}}
 
+  ;; Closed-over locals: each step of a scenario uses only its own locals
+  {:id :scenario-steps-use-state
+   :files ["src/**/*.clj"]
+   :check {:type :forbid-closed-over-locals
+           :calls ["tech.thomascothran.pavlov.bthread/scenario"]
+           :arg 0}                      ;; optional; the first argument by default
+   :message "A scenario step reads what it uses from :state or :event."}
+
   ;; Forbidden regex patterns across :file (any extension), :fn, :public-fn, or :docstring
   ;; (also supports :names / :calls selectors when symbol-scoped)
   {:id :no-throw-in-handlers
@@ -178,9 +186,17 @@ By default, rules evaluate whole files (`:scope :file`). For Clojure/ClojureScri
 | `:fn` | All top-level callables (public + private) | Exact defining form source | `path:line:col (ns/var)` |
 | `:docstring` | Every `ns` and every public callable in matched Clojure files | Docstring text (or `""` with `:missing-docstring? true` when absent) | Docstring literal `path:line:col (symbol)`, or defining form `path:line:col` when missing |
 
-- **`clj-kondo` integration:** Pure `:file` configs never invoke `clj-kondo`. When any rule uses `:public-fn`, `:fn`, or `:docstring`, Solon runs in-process `clj-kondo.core/run!` if already on the JVM classpath, or shells out to the `clj-kondo` CLI on `PATH` (honoring `<root>/.clj-kondo/config.edn` `:lint-as` mappings). Missing `clj-kondo` fails closed with exit `2`.
+- **`clj-kondo` integration:** Pure `:file` configs never invoke `clj-kondo`. When any rule uses `:public-fn`, `:fn`, `:docstring`, or a `:check` other than `:forbid-patterns`, Solon runs in-process `clj-kondo.core/run!` if already on the JVM classpath, or shells out to the `clj-kondo` CLI on `PATH` (honoring `<root>/.clj-kondo/config.edn` `:lint-as` mappings). Missing `clj-kondo` fails closed with exit `2`.
 - **`.cljc`, Git scopes, and parse errors:** Shared `.cljc` forms are deduplicated into one unit while distinct reader-conditional branches stay separate. Symbol scopes work identically with Git flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`). Syntax/reader errors in a matched Clojure file fail closed (exit `1`, `:solon/parse-error`) without aborting valid sibling files.
 - **Line-shift cache stability:** Decision-model `:state` and SHA-256 disk cache keys include `:symbol`, `:kind`, `:arglists`, and `:missing-docstring?` while omitting volatile `:location` line/column numbers — shifting a function down 20 lines still hits the disk cache while findings report the new exact `file:line:col`.
+
+#### Closed-Over Locals (`:forbid-closed-over-locals`)
+
+For calls to the vars matching `:calls`, argument `:arg` must be a vector written in the call, and each item of that vector may only use locals bound inside the item itself. An item may be the name of a top-level function. Namespaced keywords, top-level vars, and the call's other arguments are not restricted.
+
+It is decided from clj-kondo's analysis of where locals are bound and used, not from linter findings, so it needs no linter turned on and no hook installed. An argument that is not a vector written in the call, as in `(b/scenario steps)`, is reported, since what its items use cannot be checked. So is any mention of the var that is not a direct call, as in `(apply b/scenario args)` or `(map b/scenario xs)`. A var looked up at runtime, as with `resolve`, is not seen.
+
+The check applies to Clojure files only. Files in other languages that match `:files` are skipped, not reported as passing.
 
 #### JavaScript & TypeScript Support
 

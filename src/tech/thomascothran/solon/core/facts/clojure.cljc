@@ -120,6 +120,72 @@
                            (get-in e [:location :col] 0)]))
          vec)))
 
+(defn- by-location
+  [k]
+  (juxt :path #(get-in % [k :line] 0) #(get-in % [k :col] 0)))
+
+(defn- collect-local-usages
+  "Each use of a local, with where the local is bound."
+  [analysis error-paths]
+  (let [path-of #(selector/normalize-path (or (:path %) (:filename %) ""))
+        locals (into {} (map (juxt (juxt path-of :id) identity)) (:locals analysis))]
+    (->> (:local-usages analysis)
+         (keep (fn [usage]
+                 (let [path (path-of usage)
+                       local (get locals [path (:id usage)])]
+                   ;; The argument of a #() form has no binding to point to.
+                   (when (and local (not (contains? error-paths path)))
+                     {:path path
+                      :name (sym->str (:name local))
+                      ;; A local that is called has the position of the call.
+                      :location (location-from-kondo
+                                 {:row (:name-row usage) :col (:name-col usage)
+                                  :end-row (:name-end-row usage) :end-col (:name-end-col usage)})
+                      :bound-at (location-from-kondo local)}))))
+         distinct
+         (sort-by (by-location :location))
+         vec)))
+
+(defn- collect-calls
+  "Each call of a var, with its arguments as they are written there. When a
+   macro such as -> supplies some of them, or makes the call, which is which is
+   unknown, so none has a :location or :items."
+  [analysis ast-by-path error-paths]
+  (->> (:var-usages analysis)
+       (keep (fn [{:keys [arity] :as vu}]
+               (let [path (selector/normalize-path (or (:path vu) (:filename vu) ""))
+                     args (get-in ast-by-path [path :call-args [(:name-row vu) (:name-col vu)]])]
+                 (when (and arity (not (contains? error-paths path)))
+                   (cond-> {:path path
+                            :to (str (sym->str (:to vu)) "/" (sym->str (:name vu)))
+                            :location (location-from-kondo vu)
+                            :args (if (= arity (count args))
+                                    args
+                                    (vec (repeat arity {})))}
+                     (:from-var vu)
+                     (assoc :from (str (sym->str (:from vu)) "/" (sym->str (:from-var vu)))))))))
+       distinct
+       (sort-by (by-location :location))
+       vec))
+
+(defn- collect-references
+  "Each mention of a var other than to call it, such as (apply f args) or to
+   :refer it."
+  [analysis error-paths]
+  (->> (:var-usages analysis)
+       (remove #(or (:arity %) (:refer %)))
+       (keep (fn [vu]
+               (let [path (selector/normalize-path (or (:path vu) (:filename vu) ""))]
+                 (when-not (contains? error-paths path)
+                   (cond-> {:path path
+                            :to (str (sym->str (:to vu)) "/" (sym->str (:name vu)))
+                            :location (location-from-kondo vu)}
+                     (:from-var vu)
+                     (assoc :from (str (sym->str (:from vu)) "/" (sym->str (:from-var vu)))))))))
+       distinct
+       (sort-by (by-location :location))
+       vec))
+
 (defn- lookup-ast-entry
   [entries-map line col name-str]
   (or (get entries-map [line col])
@@ -134,6 +200,12 @@
   "Normalize raw clj-kondo :analysis, edamame AST metadata (:ast-by-path), and
    :kondo-findings into the canonical code fact map:
    {:namespaces [...] :requires [...] :definitions [...] :var-usages [...] :errors [...]}.
+
+   When :analysis has :locals, the map also has
+   :local-usages [{:path :name :location :bound-at}] and
+   :calls [{:path :to :from :location :args [{:location :items}]}], where :items
+   are the locations of the items of an argument written as a vector literal, and
+   :references [{:path :to :from :location}], the mentions that are not calls.
 
    Deduplicates .cljc dual-dialect (:clj/:cljs) entries at the same location into
    one record with :langs #{:clj :cljs}, excludes broken files into :errors, and
@@ -320,8 +392,12 @@
                                (or (:to-ns u) "")
                                (or (:to-var u) "")]))
              vec)]
-    {:namespaces namespaces
-     :requires requires
-     :definitions definitions
-     :var-usages var-usages
-     :errors errors}))
+    (cond-> {:namespaces namespaces
+             :requires requires
+             :definitions definitions
+             :var-usages var-usages
+             :errors errors}
+      (:locals analysis)
+      (assoc :local-usages (collect-local-usages analysis error-paths)
+             :calls (collect-calls analysis ast-by-path error-paths)
+             :references (collect-references analysis error-paths)))))

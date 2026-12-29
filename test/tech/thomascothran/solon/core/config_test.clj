@@ -268,6 +268,12 @@
                                :check {:type :forbid-requires}}]}
                      {:rules [{:id :r :files ["a.clj"]
                                :check {:type :forbid-var-usages :forbid []}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-closed-over-locals}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-closed-over-locals :calls ["a/b"] :arg -1}}]}
+                     {:rules [{:id :r :files ["a.clj"]
+                               :check {:type :forbid-closed-over-locals :calls ["a/b"] :linters [:x]}}]}
                      {:rules [{:id :r :files ["a.clj"] :scope :public-fn
                                :graph {:edges :require}
                                :questions {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}}]}
@@ -834,3 +840,28 @@
     (is (= 1 (prop "ChoicePred" "in" "minItems")))
     (is (= [2 255] ((juxt #(get % "minProperties") #(get % "maxProperties"))
                     (prop "Config" "catalogs" "additionalProperties"))))))
+
+(deftest forbid-closed-over-locals-json-test
+  (testing "JSON and EDN resolve to the same config, with and without :arg"
+    (doseq [arg [nil 1]]
+      (is (= (config/resolve-config
+              {:rules [{:id :r :files ["src/**"]
+                        :check (cond-> {:type :forbid-closed-over-locals :calls ["a/b"]}
+                                 arg (assoc :arg arg))}]})
+             (config/parse-json-string
+              (json/write-str
+               {"rules" [{"id" "r" "files" ["src/**"]
+                          "check" (cond-> {"type" "forbid-closed-over-locals" "calls" ["a/b"]}
+                                    arg (assoc "arg" arg))}]}))))))
+
+  (testing "the exported JSON Schema describes the check"
+    (let [branch (->> (json/read-str (config/json-schema-string) :key-fn identity)
+                      (tree-seq coll? #(if (map? %) (vals %) %))
+                      (filter #(and (map? %)
+                                    (= "forbid-closed-over-locals"
+                                       (get-in % ["properties" "type" "const"]))))
+                      first)]
+      (is (= ["type" "calls"] (get branch "required")))
+      (is (false? (get branch "additionalProperties")))
+      (is (= 1 (get-in branch ["properties" "calls" "minItems"])))
+      (is (= 0 (get-in branch ["properties" "arg" "minimum"]))))))

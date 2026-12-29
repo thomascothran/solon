@@ -304,7 +304,7 @@ lsc-alpha universal
 
 ### Deterministic & Hybrid Transitive Graph Pipeline
 
-Deterministic rules (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`) run purely against normalized Clojure facts with zero decision-model calls. Hybrid transitive graph rules (`:graph {:edges :require | :call}`) combine cached/live decision-model leaf classification with deterministic BFS reachability propagation across the repository require or call graph. In Git diff/PR mode, symbol scopes filter to hunk-overlapping definitions while graph rules load the full surrounding Clojure graph from the same Git snapshot.
+Deterministic rules (`:forbid-requires`, `:module-encapsulation`, `:forbid-var-usages`, `:forbid-closed-over-locals`) run purely against normalized Clojure facts with zero decision-model calls. Hybrid transitive graph rules (`:graph {:edges :require | :call}`) combine cached/live decision-model leaf classification with deterministic BFS reachability propagation across the repository require or call graph. In Git diff/PR mode, symbol scopes filter to hunk-overlapping definitions while graph rules load the full surrounding Clojure graph from the same Git snapshot.
 
 ```lsc
 lsc-alpha universal

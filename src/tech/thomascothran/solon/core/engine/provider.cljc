@@ -13,7 +13,8 @@
      model calls (:solon/evaluate-model) run non-blocking outside the bprogram
      step via pavlov-ai (ai/make-handler) and pavlov.io/make-subscriber!."
   (:require [tech.thomascothran.pavlov.bthread :as b]
-            [tech.thomascothran.solon.core.decisions :as decisions]))
+            [tech.thomascothran.solon.core.decisions :as decisions]
+            [tech.thomascothran.solon.core.engine.single-bid :as single-bid]))
 
 (defn make-budget-check-bthread
   "Pure bthread handling :solon/check-budget via budget-fn (failing closed on exceptions),
@@ -23,7 +24,8 @@
    (b/scenario
     [{:wait-on #{:solon/check-budget}}
      (fn [{:keys [event state]}]
-       (let [uid (:unit-id event)
+       (let [{:keys [budget-fn replies]} state
+             uid (:unit-id event)
              res (try
                    (budget-fn {:rule (:rule event)
                                :target (:target event)
@@ -42,8 +44,9 @@
                                       {:type :solon/context-budget-exceeded
                                        :message "Input exceeds model context budget."})})]
          {:bid {:wait-on #{:solon/check-budget}
-                :bthreads {[::budget-resp state]
-                           (b/scenario [{:request #{resp-event}}])}}
-          :state (inc state)
+                :bthreads {[::budget-resp replies]
+                           (single-bid/make-single-bid-bthread {:request #{resp-event}})}}
+          :state (update state :replies inc)
           :next-step :current}))]
-    {:initial-state 0})))
+    {:initial-state {:budget-fn budget-fn
+                     :replies 0}})))
