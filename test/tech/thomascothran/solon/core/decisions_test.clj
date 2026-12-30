@@ -161,6 +161,25 @@
         (is (= :solon/context-budget-exceeded (:type err)))
         (is (not (str/includes? (:message err) secret)))))
 
+    (testing "OpenRouter's oversized-request rejection maps to :solon/context-budget-exceeded with advice"
+      (let [call (fn [message]
+                   (decisions/anomaly->error
+                     :sample {:path "src/a.clj"}
+                     (ai/call! {:provider :openrouter-decisions
+                                :provider-options {:model "typesafe/jev-1.14"
+                                                   :post! (fn [_ _]
+                                                            {:status 400
+                                                             :body (json/write-str {:error {:message message :code 400}})})}
+                                :input input
+                                :schema schema})))
+            too-big (call "HTTP 400: {\"detail\":{\"error_type\":\"max_tokens_exceeded\"}}")
+            other (call "Unknown model: nope")]
+        (is (= :solon/context-budget-exceeded (:type too-big)))
+        (is (str/includes? (:message too-big) "narrower scope"))
+        (is (str/includes? (:message too-big) "max_tokens_exceeded"))
+        (is (= :solon/provider-error (:type other)))
+        (is (= "Unknown model: nope" (:message other)))))
+
     (testing "out-of-range probability fails Malli schema validation and maps to :solon/invalid-response"
       (let [single-rule (update sample-rule :questions select-keys [:impl])
             anomaly (ai/call! {:provider :openrouter-decisions

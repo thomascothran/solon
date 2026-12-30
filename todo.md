@@ -19,7 +19,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ### Follow-ups
 
-- [ ] **Enforce the model's token limits before calling.** Jev allows 32k tokens for state plus any one question and 64k per request, but `check-budget` only stops at 512,000 bytes. Batches are already capped so they cannot push a request that fits past 64k; a single oversized file still gets through to the provider. Must allow for the opt-in long-context header (262k).
+- [x] **Explain oversized-request rejections.** Solon does not count tokens before calling: the provider rejects what is too big, and Solon reports it as `:solon/context-budget-exceeded` with advice. This covers OpenRouter. For TypeSafe direct, `pavlov-ai` must first pass `detail.error_type` through as the anomaly message.
 - [ ] **Decide whether to normalize state that differs only in labels.** `:fn` and `:public-fn` rules on the same function do not share a call because `:scope` is in the state, and `:graph {:edges :require}` leaves do not share with `:file` rules because they add the namespace as `:symbol`. Normalizing would save calls but changes what the model sees, so compare answers first.
 
 ---

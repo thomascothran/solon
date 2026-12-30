@@ -271,8 +271,16 @@
   (or (= status 413)
       (and (contains? #{400 422} status)
            (string? message)
-           (boolean (re-find #"(?i)(context.?length|token.?limit|too.?long|maximum.?context|exceeds.*limit)"
+           (boolean (re-find #"(?i)(max.?tokens.?exceeded|context.?length|token.?limit|too.?long|maximum.?context|exceeds.*limit)"
                              message)))))
+
+(defn- anomaly-message
+  [err-type {:cognitect.anomalies/keys [message]}]
+  (if (= :solon/context-budget-exceeded err-type)
+    (str "Input is too big for the model. Use a narrower scope such as :fn, "
+         "or attach less context."
+         (when message (str " Provider said: " message)))
+    (or message "Decision model evaluation failed")))
 
 (defn anomaly->error
   "Translate a pavlov-ai Cognitect anomaly into a structured Solon error map."
@@ -290,8 +298,7 @@
     (cond-> {:type err-type
              :rule-id rule-id
              :target target
-             :message (or (:cognitect.anomalies/message anomaly)
-                          "Decision model evaluation failed")}
+             :message (anomaly-message err-type anomaly)}
       (:cognitect.anomalies/category anomaly)
       (assoc :anomaly-category (:cognitect.anomalies/category anomaly))
 
