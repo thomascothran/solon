@@ -86,6 +86,26 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
+## 7. Config Files in Other Parts of the Repository (`:include-configs`)
+
+- [ ] **Load and merge included configs (`api.clj`, `core/config.cljc`):**
+  - Let the top-level config name other `solon.edn` / `solon.json` files, by path or glob, and merge them into one config before validation, e.g.:
+    ```clojure
+    {:include-configs ["services/*/solon.edn" "libs/billing/solon.json"]
+     :rules [...]}
+    ```
+  - EDN and JSON files can include each other's format.
+- [ ] **Decide the merge rules before building:**
+  - **Paths:** are an included file's `:files`, `:ignore`, and context paths relative to its own directory or to the repository root? Proposed: its own directory, so `services/billing/solon.edn` can say `"src/**/*.clj"`, and its `:ignore` affects only its own rules.
+  - **Name clashes:** what happens when two files define the same rule `:id`, catalog, context, or plugin? Proposed: a config error naming both files.
+  - **Global settings:** can an included file set `:provider`, `:cache`, or `:policy`? Proposed: no, only the top-level file can.
+  - **Nesting:** can an included file have its own `:include-configs`? Proposed: not in the first version.
+- [ ] **Fail closed:** a missing or invalid file, a glob that matches nothing, or a path outside `--root` is a config error (exit `2`) that names the file.
+- [ ] **Verify:**
+  - Tests covering EDN and JSON includes, globs, relative paths, name clashes, each fail-closed case, and Git-scoped runs, plus the published JSON Schema and README.
+
+---
+
 ## Backlog / Later
 
 - [ ] **Optional `ast-grep` / tree-sitter extractor & sub-function scopes**
