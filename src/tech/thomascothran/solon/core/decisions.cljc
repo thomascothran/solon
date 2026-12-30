@@ -41,6 +41,15 @@
        (let [total (reduce + 0.0 (map double (vals probs)))]
          (<= (abs (- total 1.0)) 0.02))))
 
+(defn- model-scope
+  "The :scope label the model sees for TARGET. A public function is labelled
+   :public-fn even when a :fn rule asks, because the label changes answers about
+   visibility, and so that :fn and :public-fn rules can share a call."
+  [{:keys [scope private?]}]
+  (if (and (= :fn scope) (false? private?))
+    :public-fn
+    (or scope :file)))
+
 (defn format-state
   "Format target metadata, source content, and optional resolved rule :context
    into the structured decision-model :state map. Intentionally omits volatile
@@ -52,7 +61,7 @@
   (if target
     (let [formatted-target
           (cond-> {:path (:path target)
-                   :scope (or (:scope target) :file)
+                   :scope (model-scope target)
                    :content state}
             (some? (:symbol target))
             (assoc :symbol (:symbol target))

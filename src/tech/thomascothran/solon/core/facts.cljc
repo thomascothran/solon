@@ -564,6 +564,7 @@
                         :rule rule
                         :target (cond-> {:path matched-path
                                          :scope scope
+                                         :private? (boolean (:private? d))
                                          :symbol (:symbol d)
                                          :kind (:kind d)
                                          :location (:location d)}

@@ -106,6 +106,36 @@
       (is (= {[:a "a.clj"] [:a "a.clj"] [:b "a.clj"] [:a "a.clj"]}
              (model-batch/batch-keys [(unit :a "a.clj" "m") (unit :b "a.clj" "m")]))))))
 
+(deftest fn-and-public-fn-rules-share-calls-for-public-functions-test
+  (let [definition (fn [sym private? line]
+                     {:path "src/a.clj" :ns "a" :symbol sym :kind :defn
+                      :private? private? :callable? true :arglists ["[x]"]
+                      :source (str "(defn " sym " [x] x)")
+                      :location {:line line :col 1 :end-line line :end-col 20}})
+        events (atom [])
+        res (run (resolve-rules (noul-rule :all-fns "Errors?" :scope :fn)
+                                (noul-rule :public-fns "Docs?" :scope :public-fn))
+              {:extract-fn (constantly
+                            {:files files
+                             :clojure {:namespaces [] :requires [] :var-usages [] :errors []
+                                       :definitions [(definition "a/open" false 2)
+                                                     (definition "a/hidden" true 3)]}})
+               :ai-handler (recording-handler events (answer-by-ask {"Errors?" 0.9 "Docs?" 0.2}))})]
+    (testing "findings still report the rule's own scope"
+      (is (= #{["a/open" :fn] ["a/hidden" :fn]}
+             (set (map (comp (juxt :symbol :scope) :target)
+                       (get-in res [:policy-result :findings]))))))
+    (testing "the model is told each function's visibility, not the rule's scope"
+      (is (= {["a/open" :public-fn] #{"Errors?" "Docs?"}
+              ["a/hidden" :fn] #{"Errors?"}}
+             (into {} (map (fn [{:keys [input]}]
+                             [((juxt :symbol :scope) (get-in input [:state :target]))
+                              (set (map :instructions (vals (:questions input))))]))
+                   @events))))
+    (is (= 2 (count @events)))
+    (is (= {:all-fns 2 :public-fns 1}
+           (frequencies (map :rule-id (get-in res [:policy-result :evaluated-units])))))))
+
 (deftest graph-rules-share-calls-for-the-same-leaf-test
   (let [events (atom [])
         res (run (resolve-rules (noul-rule :no-http "HTTP?" :graph {:edges :require})

@@ -20,7 +20,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 ### Follow-ups
 
 - [x] **Explain oversized-request rejections.** Solon does not count tokens before calling: the provider rejects what is too big, and Solon reports it as `:solon/context-budget-exceeded` with advice. This covers OpenRouter and TypeSafe direct.
-- [ ] **Decide whether to normalize state that differs only in labels.** `:fn` and `:public-fn` rules on the same function do not share a call because `:scope` is in the state, and `:graph {:edges :require}` leaves do not share with `:file` rules because they add the namespace as `:symbol`. Normalizing would save calls but changes what the model sees, so compare answers first.
+- [x] **Label functions by their own visibility.** `:fn` and `:public-fn` rules on the same public function now share a call, because the model is sent `:scope :public-fn` for every public function and `:fn` for every private one. `:graph {:edges :require}` leaves deliberately stay separate from `:file` rules: they also send the namespace as `:symbol`, which shifted some answers in a trial.
 
 ---
 
