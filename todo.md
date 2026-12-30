@@ -95,11 +95,12 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
      :rules [...]}
     ```
   - EDN and JSON files can include each other's format.
-- [ ] **Decide the merge rules before building:**
-  - **Paths:** are an included file's `:files`, `:ignore`, and context paths relative to its own directory or to the repository root? Proposed: its own directory, so `services/billing/solon.edn` can say `"src/**/*.clj"`, and its `:ignore` affects only its own rules.
-  - **Name clashes:** what happens when two files define the same rule `:id`, catalog, context, or plugin? Proposed: a config error naming both files.
-  - **Global settings:** can an included file set `:provider`, `:cache`, or `:policy`? Proposed: no, only the top-level file can.
-  - **Nesting:** can an included file have its own `:include-configs`? Proposed: not in the first version.
+- [ ] **Apply these merge rules:**
+  - **Paths:** an included file's `:files`, `:ignore`, and context paths are relative to its own directory. In `services/billing/solon.edn`, `"src/**/*.clj"` matches files under `services/billing/src/`.
+  - **Ignore:** an included file's `:ignore` affects only the rules in that file.
+  - **Name clashes:** two files defining the same rule `:id`, catalog, context, or plugin is a config error that names both files.
+  - **Global settings:** only the top-level file can set `:provider`, `:cache`, or `:policy`. Setting one in an included file is a config error.
+  - **Nesting:** an included file cannot have its own `:include-configs` in the first version. Doing so is a config error.
 - [ ] **Fail closed:** a missing or invalid file, a glob that matches nothing, or a path outside `--root` is a config error (exit `2`) that names the file.
 - [ ] **Verify:**
   - Tests covering EDN and JSON includes, globs, relative paths, name clashes, each fail-closed case, and Git-scoped runs, plus the published JSON Schema and README.
