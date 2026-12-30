@@ -99,7 +99,7 @@ lsc-alpha universal
   end
 ```
 
-- **Questions are pooled; state never is.** Decision models judge each question independently, but every question sees the whole state, and unrelated state lowers accuracy. Rules share a call only when their state (target, scope, resolved context) and model are already identical.
+- **Questions are pooled; state never is.** Decision models judge each question independently, but every question sees the whole state, and unrelated state lowers accuracy. Rules share a call only when their state (target, scope, resolved context) and model are already identical. A public function is labelled `:public-fn` whichever rule asks, so ordinary `:fn` and `:public-fn` rules can share. `:require` graph leaves stay separate from `:file` rules because they also send the namespace as `:symbol`, which shifted some answers in a trial.
 - **No waiting for siblings.** The batcher is the lowest-priority bthread, so a batch closes once nothing else can progress. A plugin can hold one rule back until another settles; the held rule then makes a later call.
 - **Batches stay small enough.** Rules split across calls at 256 questions, at 64,000 bytes of question text, or when the combined request fails the run's budget check. One rule's questions are never split.
 - **Rules stay isolated.** If the provider rejects a shared request, or a response fails validation, each rule asks again alone. Outages, timeouts, rate limits, and credential errors fail every rule in the batch closed, with no extra calls.

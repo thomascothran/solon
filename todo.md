@@ -4,23 +4,10 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 1. Cross-Rule Request Coalescing & Per-Question Caching
+## 1. Small Fixes
 
-- [x] **Per-question cache granularity (`core/engine/cache.cljc`, `cache/fs.clj`):**
-  - Partition cache entries by `(provider, model, state-hash, question-spec-hash)` rather than per whole rule so adding or editing one question does not invalidate cached answers for unchanged sibling questions.
-  - Keep volatile `:location` (line/col) excluded from `:state` hashing so line-shift cache stability is preserved.
-- [x] **Cross-rule request coalescing (`core/engine/orchestrator.cljc`, `core/decisions.cljc`):**
-  - Group all cache-missed semantic questions across rules (and `:graph` leaves) that share the same normalized `:state` hash (same target + same resolved `:context` + same `:include-context` payload) into a single Decisions API call (chunking cleanly at the 256-question wire limit).
-  - Namespace wire question keys internally (e.g. by `[rule-id q-id]`), validate all responses fail-closed via Malli, fan answers back out to each rule's verdict/predicate evaluation, and write individual per-question cache entries.
-  - Enforce pre-flight fail-closed byte/char budgets on the coalesced payload (falling back or failing closed deterministically if a coalesced request would exceed transport limits).
-- [x] **Verify:**
-  - Unit, Pavlov model-checking, and disk-cache tests confirming: multiple rules targeting the same file/symbol + context emit 1 provider call; editing one question hits cache for unchanged sibling questions; mock responses, budgets, guard plugins (`:solon/unit-skipped`), and error isolation continue to work cleanly.
-- [x] **Never widen state to form a batch:** only rules whose `:state` and model are already identical share a call. Unrelated state lowers accuracy; unrelated questions do not.
-
-### Follow-ups
-
-- [x] **Explain oversized-request rejections.** Solon does not count tokens before calling: the provider rejects what is too big, and Solon reports it as `:solon/context-budget-exceeded` with advice. This covers OpenRouter and TypeSafe direct.
-- [x] **Label functions by their own visibility.** `:fn` and `:public-fn` rules on the same public function now share a call, because the model is sent `:scope :public-fn` for every public function and `:fn` for every private one. `:graph {:edges :require}` leaves deliberately stay separate from `:file` rules: they also send the namespace as `:symbol`, which shifted some answers in a trial.
+- [ ] **Label public functions correctly in `:graph {:edges :call}` rules (`core/rules.cljc`).** These rules tell the model `:scope :fn` for every function, even public ones. Ordinary `:fn` and `:public-fn` rules already send `:public-fn` for public functions. `build-call-graph` records `:private?`, but it does not reach the target sent to the model.
+- [ ] **Run the hidden test in `api_test.clj`.** `json-config-discovery-and-execution-test` is defined twice, so the second definition replaces the first and the first never runs. Rename one.
 
 ---
 
@@ -67,7 +54,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 - [ ] **Calibration runner & reporting (`core/calibrate.cljc`, `api.clj`, `cli.clj`):**
   - Add `solon/calibrate!` and `bb solon calibrate` (or `--calibrate`) to evaluate declared fixtures against the configured decision model/provider.
   - Compute per-rule and per-question score distributions, true/false positives & negatives, precision/recall, separation margins, and flag miscalibrated `:warn`/`:fail` thresholds (with suggested cutoffs when classes are separable).
-  - Exit non-zero when fixtures fail expected verdicts so calibration can run in CI when tuning `:ask` prompts or upgrading models (e.g. `jev-1.14` → `jev-1.15` / `pplx-decider`).
+  - Exit non-zero when fixtures fail expected verdicts so calibration can run in CI when tuning `:ask` prompts or upgrading models (e.g. `jev-1.14` → `jev-1.16`).
 - [ ] **Verify:**
   - Deterministic mock-provider unit tests + CLI tests covering passing/failing fixtures, threshold recommendations, `:noul`/`:choice`/`:score` + compound `:verdict` rules, and fail-closed invalid fixture errors.
 
@@ -102,7 +89,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 ## Backlog / Later
 
 - [ ] **Optional `ast-grep` / tree-sitter extractor & sub-function scopes**
-  - Add an optional `ast-grep` (or tree-sitter) extractor to `extractor.registry` to unlock multi-language structural support beyond Clojure and JS/TS (Python, Go, Rust, Java, SQL, etc.) without writing a bespoke compiler-API extractor per language.
+  - Add an optional `ast-grep` (or tree-sitter) extractor to `extractor.registry` to unlock multi-language structural support beyond Clojure, JS/TS, and Java (Python, Go, Rust, SQL, etc.) without writing a bespoke compiler-API extractor per language.
   - Support fine-grained sub-function AST scopes / selectors (e.g. call expressions, JSX elements, `try`/`catch` blocks, route handlers, SQL query literals) so semantic and deterministic rules can target exact AST nodes rather than whole files or top-level functions.
 
 - [ ] **Deterministic pre-filters on semantic rules & decision-model triage on deterministic checks**
@@ -113,8 +100,8 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
   - Support `--write-baseline` and `--baseline <file>` fingerprinted by symbol/content hash so teams can adopt Solon incrementally on legacy repos and fail CI only on new violations.
   - Support explicit inline suppressions (e.g. `; solon-allow :rule-id "reason"`) with optional required rationale strings.
 
-- [ ] **Per-rule model routing & uncertainty escalation**
-  - Allow per-rule `:provider` / `:model` overrides in `solon.edn` and optional two-stage cascades (screen with a fast/cheap decision model, escalate to a stronger model only when probability falls in a configurable uncertain band such as `0.35..0.65`).
+- [ ] **Per-rule providers & uncertainty escalation**
+  - A rule's `:model` already overrides the default, but it is undocumented, and a rule's `:provider` is silently ignored. Document `:model`, support `:provider`, and add optional two-stage cascades (screen with a fast/cheap decision model, escalate to a stronger model only when probability falls in a configurable uncertain band such as `0.35..0.65`).
 
 - [ ] **Churn-weighted tech-debt ranking mode (`--rank`)**
   - Combine `:score` rule outputs with recent Git commit churn (`host.git`) to emit a prioritized refactoring leaderboard alongside pass/fail CI gating.
