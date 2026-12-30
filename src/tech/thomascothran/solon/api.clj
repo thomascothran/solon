@@ -26,7 +26,7 @@
             [tech.thomascothran.solon.provider.mock :as mock]))
 
 (def default-openrouter-model "typesafe/jev-1.14")
-(def default-typesafe-model "jev-1.14")
+(def default-typesafe-model "jev-1.16.0")
 (def default-timeout-ms 30000)
 
 (defn resolve-config
@@ -134,7 +134,12 @@
       (let [default-model (if (= prov-key :typesafe-decisions)
                             default-typesafe-model
                             default-openrouter-model)
-            effective-model (or model (:model cfg-prov) default-model)
+            ;; Providers name models differently, so a model configured for
+            ;; one provider is not used when an option selects another.
+            cfg-model (when (or (nil? (:type cfg-prov))
+                                (= prov-key (normalize-provider-type (:type cfg-prov))))
+                        (:model cfg-prov))
+            effective-model (or model cfg-model default-model)
             resolved-key (if http-post-fn
                            (or api-key (:api-key cfg-prov) "test-key")
                            (creds/resolve-api-key prov-key (cond-> cfg-prov

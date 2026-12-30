@@ -322,6 +322,29 @@
       (is (some? ex))
       (is (= :solon/context-budget-exceeded (:type (ex-data ex)))))))
 
+(deftest model-matches-the-provider-in-use-test
+  (doseq [[why provider-config opts expected]
+          [["no provider config" nil {} "typesafe/jev-1.14"]
+           ["provider chosen by option" nil {:provider :typesafe} "jev-1.16.0"]
+           ["provider chosen by config" {:type :typesafe} {} "jev-1.16.0"]
+           ["configured model belongs to another provider"
+            {:type :openrouter :model "typesafe/jev-1.14"} {:provider :typesafe} "jev-1.16.0"]
+           ["configured model belongs to the same provider"
+            {:type :typesafe-decisions :model "jev-1.14.0"} {:provider :typesafe} "jev-1.14.0"]
+           ["configured model names no provider"
+            {:model "jev-1.14.0"} {:provider :typesafe} "jev-1.14.0"]
+           ["explicit model wins"
+            {:type :openrouter :model "typesafe/jev-1.14"}
+            {:provider :typesafe :model "jev-1.13.0"} "jev-1.13.0"]]]
+    (testing why
+      (let [resolved (api/resolve-config
+                       (cond-> {:rules [{:id :r :files ["*.md"]
+                                         :questions {:q {:type :noul :ask "Ok?" :fail [:< 0.1]}}}]}
+                         provider-config (assoc :provider provider-config)))
+            setup (api/build-ai-setup resolved (assoc opts :http-post-fn (fn [_ _] nil)))]
+        (is (= expected (:model setup)))
+        (is (= expected (get-in setup [:ai-config :provider-options :model])))))))
+
 (defn- git-cmd!
   [dir & args]
   (let [pb (doto (ProcessBuilder. ^java.util.List (into ["git"] args))

@@ -267,6 +267,7 @@ bb solon --root examples/basic --dry-run
 
 # Run against a project using OpenRouter or TypeSafe Decisions (uses OPENROUTER_API_KEY / TYPESAFE_API_KEY)
 bb solon --root . --provider openrouter
+bb solon --root . --provider typesafe
 
 # Run with deterministic mock responses (useful for local verification and tests)
 bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn

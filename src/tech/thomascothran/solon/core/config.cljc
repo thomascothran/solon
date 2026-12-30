@@ -19,8 +19,7 @@
 (def valid-graph-propagate #{:all :fail-only})
 
 (def default-ignore [".git/**"])
-(def default-provider {:type :openrouter
-                       :model "typesafe/jev-1.14"})
+(def default-provider {:type :openrouter})
 
 (defn- non-blank-string?
   [x]
@@ -1018,7 +1017,6 @@
         raw-prov (:provider raw-config)
         provider (cond
                    (nil? raw-prov) default-provider
-                   (map? raw-prov) (merge default-provider raw-prov)
                    :else raw-prov)
         cache-cfg (:cache raw-config)
         raw-rules (if (contains? raw-config :rules) (:rules raw-config) [])
