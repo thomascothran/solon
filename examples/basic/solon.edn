@@ -1,7 +1,7 @@
 {:ignore [".git/**" "target/**" "node_modules/**" "mock-responses.edn"]
 
  :provider {:type :openrouter
-            :model "typesafe/jev-1.14"}
+            :model "typesafe/jev-1.16"}
 
  :catalogs
  {:domains {:ledger  "Double-entry accounting, journal entries, posting, balances"

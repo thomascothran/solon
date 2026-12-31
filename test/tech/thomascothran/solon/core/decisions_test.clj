@@ -114,7 +114,7 @@
                         {:status 200
                          :body (json/write-str {:answers wire-answers})})
             raw (ai/call! {:provider :openrouter-decisions
-                           :provider-options {:model "typesafe/jev-1.14"
+                           :provider-options {:model "typesafe/jev-1.16"
                                               :api-key "sk-secret-do-not-echo"
                                               :post! fake-post}
                            :input input
@@ -138,7 +138,7 @@
                         {:status 200
                          :body (json/write-str {:answers wire-answers})})
             raw (ai/call! {:provider :typesafe-decisions
-                           :provider-options {:model "jev-1.14"
+                           :provider-options {:model "jev-1.16"
                                               :api-key "ts-secret"
                                               :post! fake-post}
                            :input input
@@ -151,7 +151,7 @@
     (testing "HTTP 413 anomaly maps to :solon/context-budget-exceeded and never echoes API key"
       (let [secret "sk-super-secret-token-999"
             anomaly (ai/call! {:provider :openrouter-decisions
-                               :provider-options {:model "typesafe/jev-1.14"
+                               :provider-options {:model "typesafe/jev-1.16"
                                                   :api-key secret
                                                   :post! (fn [_ _] {:status 413 :body "payload too large"})}
                                :input input
@@ -166,7 +166,7 @@
                    (decisions/anomaly->error
                      :sample {:path "src/a.clj"}
                      (ai/call! {:provider :openrouter-decisions
-                                :provider-options {:model "typesafe/jev-1.14"
+                                :provider-options {:model "typesafe/jev-1.16"
                                                    :post! (fn [_ _]
                                                             {:status 400
                                                              :body (json/write-str {:error {:message message :code 400}})})}
@@ -183,7 +183,7 @@
     (testing "out-of-range probability fails Malli schema validation and maps to :solon/invalid-response"
       (let [single-rule (update sample-rule :questions select-keys [:impl])
             anomaly (ai/call! {:provider :openrouter-decisions
-                               :provider-options {:model "typesafe/jev-1.14"
+                               :provider-options {:model "typesafe/jev-1.16"
                                                   :post! (fn [_ _]
                                                            {:status 200
                                                             :body (json/write-str
@@ -214,7 +214,7 @@
           schema (decisions/build-answer-schema {:questions qs})
           raw-data (ai/call! {:provider :openrouter-decisions
                               :provider-options
-                              {:model "typesafe/jev-1.14"
+                              {:model "typesafe/jev-1.16"
                                :post! (fn [_ _]
                                         {:status 200
                                          :body (json/write-str

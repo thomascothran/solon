@@ -20,7 +20,7 @@ Create a `solon.edn` file at your project root. A single configuration can combi
 
 ```clojure
 {:provider {:type :openrouter
-            :model "typesafe/jev-1.14"}
+            :model "typesafe/jev-1.16"}
 
  ;; Reusable option catalogs for :choice questions
  :catalogs
@@ -311,10 +311,10 @@ The top-level config can merge in other `solon.edn` / `solon.json` files, so eac
 A rule with `:questions` can use a different model from the rest:
 
 ```clojure
-{:provider {:type :openrouter :model "typesafe/jev-1.14"}
+{:provider {:type :openrouter :model "typesafe/jev-1.16"}
  :rules [{:id :tenant-isolation
           :files ["src/**/*.clj"]
-          :model "typesafe/jev-1.16"
+          :model "<another-model-id>"
           :questions {...}}]}
 ```
 

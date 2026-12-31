@@ -36,7 +36,7 @@
                   :target {:path "src/a.clj" :scope :file}
                   :state "(ns a)"
                   :provider :openrouter-decisions
-                  :model "typesafe/jev-1.14"}
+                  :model "typesafe/jev-1.16"}
         base-key (only-key base-req)]
 
     (testing "key is deterministic 64-char hex SHA-256"

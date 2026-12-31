@@ -20,7 +20,7 @@
     "  --root <dir>              Project root directory (default: .)"
     "  --config <file>           Path to solon.json or solon.edn (default: auto-discover in <root>)"
     "  --provider <name>         Provider override: openrouter | typesafe | mock"
-    "  --model <model-id>        Model override (e.g. typesafe/jev-1.14)"
+    "  --model <model-id>        Model override (e.g. typesafe/jev-1.16)"
     "  --mock-responses <file>   EDN map of mock answers (implies --provider mock)"
     "  --format <fmt>            Output format: terminal | markdown | edn | json | sarif (default: terminal)"
     "  --cache-dir <dir>         Disk evaluation cache directory (default: <root>/.solon-cache)"

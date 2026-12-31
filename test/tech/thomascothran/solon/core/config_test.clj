@@ -470,7 +470,7 @@
   (let [edn-str
         (str "{:ignore [\".git/**\" \"target/**\"]\n"
              " :provider {:type :openrouter\n"
-             "            :model \"typesafe/jev-1.14\"\n"
+             "            :model \"typesafe/jev-1.16\"\n"
              "            :timeout-ms 45000\n"
              "            :headers {\"HTTP-Referer\" \"https://example.com\"\n"
              "                      \"X-Title\" \"Solon\"}\n"
@@ -526,7 +526,7 @@
          {"$schema" "./solon.schema.json"
           "ignore" [".git/**" "target/**"]
           "provider" {"type" "openrouter"
-                      "model" "typesafe/jev-1.14"
+                      "model" "typesafe/jev-1.16"
                       "timeout-ms" 45000
                       "headers" {"HTTP-Referer" "https://example.com"
                                  "X-Title" "Solon"}

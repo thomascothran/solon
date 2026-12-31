@@ -120,7 +120,7 @@
       (spit (str (fs/path tmp-proj "src/billing/invoice.clj")) "(ns billing.invoice)")
       (spit (str (fs/path tmp-proj "solon.edn"))
             (pr-str
-             {:provider {:type :openrouter :model "typesafe/jev-1.14"}
+             {:provider {:type :openrouter :model "typesafe/jev-1.16"}
               :contexts {:domains {:file "docs/domains.md"}
                          :all-domains {:files ["docs/domains/*.md"]}}
               :rules [{:id :billing-ownership
@@ -324,17 +324,17 @@
 
 (deftest model-matches-the-provider-in-use-test
   (doseq [[why provider-config opts expected]
-          [["no provider config" nil {} "typesafe/jev-1.14"]
+          [["no provider config" nil {} "typesafe/jev-1.16"]
            ["provider chosen by option" nil {:provider :typesafe} "jev-1.16.0"]
            ["provider chosen by config" {:type :typesafe} {} "jev-1.16.0"]
            ["configured model belongs to another provider"
-            {:type :openrouter :model "typesafe/jev-1.14"} {:provider :typesafe} "jev-1.16.0"]
+            {:type :openrouter :model "typesafe/jev-1.16"} {:provider :typesafe} "jev-1.16.0"]
            ["configured model belongs to the same provider"
-            {:type :typesafe-decisions :model "jev-1.14.0"} {:provider :typesafe} "jev-1.14.0"]
+            {:type :typesafe-decisions :model "jev-1.15.0"} {:provider :typesafe} "jev-1.15.0"]
            ["configured model names no provider"
-            {:model "jev-1.14.0"} {:provider :typesafe} "jev-1.14.0"]
+            {:model "jev-1.15.0"} {:provider :typesafe} "jev-1.15.0"]
            ["explicit model wins"
-            {:type :openrouter :model "typesafe/jev-1.14"}
+            {:type :openrouter :model "typesafe/jev-1.16"}
             {:provider :typesafe :model "jev-1.13.0"} "jev-1.13.0"]]]
     (testing why
       (let [resolved (api/resolve-config

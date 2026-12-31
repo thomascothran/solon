@@ -29,7 +29,7 @@
             [tech.thomascothran.solon.host.git :as host-git]
             [tech.thomascothran.solon.provider.mock :as mock]))
 
-(def default-openrouter-model "typesafe/jev-1.14")
+(def default-openrouter-model "typesafe/jev-1.16")
 (def default-typesafe-model "jev-1.16.0")
 (def default-timeout-ms 30000)
 

@@ -490,7 +490,7 @@
       (write-file! repo "src/billing.clj" "(ns billing) ;; v1")
       (write-file! repo "solon.edn"
                    (pr-str
-                    {:provider {:type :openrouter :model "typesafe/jev-1.14"}
+                    {:provider {:type :openrouter :model "typesafe/jev-1.16"}
                      :contexts {:domains {:file "docs/domains.md"}
                                 :all-domains {:files ["docs/domains/*.md"]}}
                      :rules [{:id :billing-check

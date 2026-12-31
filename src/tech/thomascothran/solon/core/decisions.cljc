@@ -159,7 +159,7 @@
    serialized UTF-8 :max-bytes (default 512000). Never truncates input."
   ([request] (check-budget request {}))
   ([request {:keys [model max-bytes max-chars]
-             :or {model "typesafe/jev-1.14"
+             :or {model "typesafe/jev-1.16"
                   max-bytes default-max-bytes}}]
    (let [input (build-input request)
          state-json (json/write-str (:state input))
