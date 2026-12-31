@@ -15,6 +15,14 @@
     (walk/keywordize-keys x)
     x))
 
+(defn- keywordize-code-context
+  "Convert string keys to keywords throughout a context spec that has a type, so
+   its method sees the same keys from solon.json as from solon.edn."
+  [x]
+  (if (and (map? x) (contains? x "type"))
+    (keywordize-keys-deep x)
+    x))
+
 (def ^:private qualified-symbol-pattern
   "Shared by the JSON decoder and the exported JSON Schema so both accept exactly
    the same strings."
@@ -138,8 +146,11 @@
                      non-empty-non-blanks
                      [:map-of (assoc identifier-keys :min 1) identifier non-blank]]]]
            [:map (mp {:description "Inline context text."})
-            [:text non-blank]]]
-          [:map
+            [:text non-blank]]
+           [:map {:description "Code context built by the tech.thomascothran.solon.context method for this type. Other keys are passed to the method."}
+            [:type identifier]]]
+          [:map {:decode/json keywordize-code-context}
+           [:type {:optional true} :keyword]
            [:files {:optional true} (by-shape {:object [:map-of identifier :any]})]])
         rule-context-schema
         (if strict?

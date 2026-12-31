@@ -34,6 +34,7 @@
                    [tech.thomascothran.solon.extractor.java-test]
                    [tech.thomascothran.solon.extractor.typescript-test]
                    [tech.thomascothran.solon.extractor.registry-test]
+                   [tech.thomascothran.solon.context-test]
                    [tech.thomascothran.solon.api-test]
                    [tech.thomascothran.solon.cli-test])
         :task (let [res (t/run-tests 'tech.thomascothran.solon.core.config-test
@@ -58,6 +59,7 @@
                                      'tech.thomascothran.solon.extractor.java-test
                                      'tech.thomascothran.solon.extractor.typescript-test
                                      'tech.thomascothran.solon.extractor.registry-test
+                                     'tech.thomascothran.solon.context-test
                                      'tech.thomascothran.solon.api-test
                                      'tech.thomascothran.solon.cli-test)]
                 (when (pos? (+ (:fail res) (:error res)))

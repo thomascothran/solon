@@ -12,11 +12,14 @@
 
    Per-language analysis normalizers live in tech.thomascothran.solon.core.facts.*
    and are re-exported here for backwards compatibility."
-  (:require [tech.thomascothran.solon.core.config :as config]
+  (:require [clojure.walk :as walk]
+            [tech.thomascothran.solon.context :as context]
+            [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts.clojure :as facts-clj]
             [tech.thomascothran.solon.core.facts.common :as common]
             [tech.thomascothran.solon.core.facts.java :as facts-java]
             [tech.thomascothran.solon.core.facts.typescript :as facts-ts]
+            [tech.thomascothran.solon.core.graph :as graph]
             [tech.thomascothran.solon.core.lang :as lang]
             [tech.thomascothran.solon.core.selector :as selector]))
 
@@ -89,6 +92,15 @@
 ;; Capability derivation
 ;; ---------------------------------------------------------------------------
 
+(defn- code-contexts
+  "The [name spec] entries of RULE's :context that are built from code."
+  [rule]
+  (filter (comp config/code-context? val) (:context rule)))
+
+(defn- context-capabilities
+  [rule]
+  (into #{} (mapcat (comp context/required-capabilities val)) (code-contexts rule)))
+
 (defn rule-capabilities
   "Return the set of extractor capabilities required by a single RULE."
   [rule]
@@ -96,7 +108,7 @@
         explicit (:capabilities rule)
         check (:check rule)
         graph (:graph rule)]
-    (cond-> #{:file/contents}
+    (cond-> (conj (context-capabilities rule) :file/contents)
       (or (contains? symbol-scopes scope)
           (seq (:names rule)))
       (conj :clojure/symbols)
@@ -523,10 +535,61 @@
       (boolean
        (some #(selector/symbol-matches-name-pattern? sym %) name-patterns)))))
 
+(defn context-input
+  "What FACTS offers context methods, as the :facts of their input. The call index
+   is shared by every target and only computed if a context reads it."
+  [{:keys [files all-files] :as facts}]
+  (let [code (code-facts facts)]
+    {:files (if (seq all-files) all-files files)
+     :code code
+     :call-index (delay (graph/call-index code))}))
+
+(defn- plain-data
+  "Return X with every lazy part realized, or throw when it holds something other
+   than data, which could be neither sent to the model nor cached reliably."
+  [x]
+  (walk/postwalk
+   (fn [v]
+     (if (or (nil? v) (string? v) (number? v) (boolean? v)
+             (keyword? v) (symbol? v) (coll? v))
+       v
+       (throw (ex-info (str "returned something that is not plain data: " (pr-str v)) {}))))
+   x))
+
+(defn attach-context
+  "Add UNIT's :context: DOCUMENTS (its rule's resolved documents, or nil) plus each
+   of the rule's code contexts, built for this unit from CONTEXT-FACTS (see
+   context-input). When one cannot be built, return the unit with an
+   :extraction-error, so that it fails without asking the model."
+  [{:keys [rule target content] :as unit} documents context-facts]
+  (let [built (reduce
+               (fn [acc [ctx-key spec]]
+                 (try
+                   (assoc acc ctx-key
+                          (plain-data
+                           (context/build-context spec {:target target
+                                                        :content content
+                                                        :facts context-facts})))
+                   (catch #?(:clj Throwable :cljs :default) e
+                     (reduced
+                      {::error {:type :solon/context-error
+                                :rule-id (:id rule)
+                                :target target
+                                :context-key ctx-key
+                                :message (str "Could not build context " (pr-str ctx-key)
+                                              " (" (pr-str (:type spec)) "): "
+                                              (or (ex-message e) (str e)))}}))))
+               documents
+               (code-contexts rule))]
+    (cond
+      (::error built) (assoc unit :extraction-error (::error built))
+      (some? built)   (assoc unit :context built)
+      :else           unit)))
+
 (defn- resolve-single-rule-targets
   [rule {:keys [files-by-path all-paths defs-by-path ns-by-path
                 usages-by-def errors-by-path changed-by-path
-                resolved-contexts include-doc-location?]}]
+                resolved-contexts context-facts include-doc-location?]}]
   (let [scope (:scope rule)
         rule-id (:id rule)
         call-patterns (:calls rule)
@@ -534,17 +597,23 @@
         fn-filtered? (or (seq call-patterns) (seq name-patterns))
         matched-paths (selector/select-files (:files rule) all-paths)
         rule-context (when (and (some? resolved-contexts) (seq matched-paths))
-                       (config/resolve-rule-context rule resolved-contexts))]
+                       (config/resolve-rule-context rule resolved-contexts))
+        with-context (if (some? rule-context)
+                       #(attach-context % rule-context context-facts)
+                       identity)
+        context-reads-code? (code-capabilities? (context-capabilities rule))]
     (case scope
       :file
       (for [matched-path matched-paths
-            :let [file-fact (get files-by-path matched-path)]]
-        (cond-> {:unit-id [rule-id matched-path]
-                 :rule rule
-                 :target {:path matched-path
-                          :scope :file}
-                 :content (:content file-fact)}
-          (some? rule-context) (assoc :context rule-context)))
+            :let [file-fact (get files-by-path matched-path)
+                  err (when context-reads-code? (get errors-by-path matched-path))]]
+        (if err
+          (make-parse-error-unit rule matched-path err)
+          (with-context {:unit-id [rule-id matched-path]
+                         :rule rule
+                         :target {:path matched-path
+                                  :scope :file}
+                         :content (:content file-fact)})))
 
       (:public-fn :fn)
       (mapcat
@@ -560,17 +629,17 @@
                            (filter #(location-overlaps-changed-lines? (:location %) hunks))
                            vec)]
              (for [[uid d] (build-symbol-unit-ids rule-id matched-path defs :symbol)]
-               (cond-> {:unit-id uid
-                        :rule rule
-                        :target (cond-> {:path matched-path
-                                         :scope scope
-                                         :private? (boolean (:private? d))
-                                         :symbol (:symbol d)
-                                         :kind (:kind d)
-                                         :location (:location d)}
-                                  (seq (:arglists d)) (assoc :arglists (:arglists d)))
-                        :content (:source d)}
-                 (some? rule-context) (assoc :context rule-context))))))
+               (with-context
+                 {:unit-id uid
+                  :rule rule
+                  :target (cond-> {:path matched-path
+                                   :scope scope
+                                   :symbol (:symbol d)
+                                   :kind (:kind d)
+                                   :private? (boolean (:private? d))
+                                   :location (:location d)}
+                            (seq (:arglists d)) (assoc :arglists (:arglists d)))
+                  :content (:source d)})))))
        (filter supported-code-file? matched-paths))
 
       :docstring
@@ -611,19 +680,19 @@
              (for [[uid item] (build-symbol-unit-ids rule-id matched-path items :symbol)
                    :let [doc (:doc item)
                          missing? (nil? doc)]]
-               (cond-> {:unit-id uid
-                        :rule rule
-                        :target (cond-> {:path matched-path
-                                         :scope :docstring
-                                         :symbol (:symbol item)
-                                         :kind (:kind item)
-                                         :missing-docstring? missing?
-                                         :location (or (:doc-location item) (:location item))}
-                                  (seq (:arglists item)) (assoc :arglists (:arglists item)))
-                        :content (or doc "")}
-                 (and include-doc-location? (some? (:doc-location item)))
-                 (assoc :doc-location (:doc-location item))
-                 (some? rule-context) (assoc :context rule-context))))))
+               (with-context
+                 (cond-> {:unit-id uid
+                          :rule rule
+                          :target (cond-> {:path matched-path
+                                           :scope :docstring
+                                           :symbol (:symbol item)
+                                           :kind (:kind item)
+                                           :missing-docstring? missing?
+                                           :location (or (:doc-location item) (:location item))}
+                                    (seq (:arglists item)) (assoc :arglists (:arglists item)))
+                          :content (or doc "")}
+                   (and include-doc-location? (some? (:doc-location item)))
+                   (assoc :doc-location (:doc-location item))))))))
        (filter supported-code-file? matched-paths))
 
       ;; Unknown / unsupported scopes pass through to fail-closed bthreads.
@@ -677,6 +746,7 @@
              :changed-by-path (when (map? changed-lines)
                                 (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
              :resolved-contexts (or contexts {})
+             :context-facts (context-input facts)
              :include-doc-location? false}
         semantic-rules (filter semantic-rule? rules)]
     (vec (mapcat #(resolve-single-rule-targets % idx) semantic-rules))))

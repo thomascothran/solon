@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.facts :as facts]
+            [tech.thomascothran.solon.core.graph :as graph]
             [tech.thomascothran.solon.core.rules :as rules]))
 
 (deftest ns-and-var-pattern-matching-test
@@ -467,7 +468,7 @@
                                  :forbid ["global#eval"]}}]})
           units (rules/resolve-deterministic-units (:rules cfg) {:files files :code ts-facts})
           findings (vec (mapcat :findings units))
-          call-graph (rules/build-call-graph ts-facts)]
+          call-graph (graph/build-call-graph ts-facts)]
       (is (= 2 (count findings)))
       (is (= [:encap :no-eval] (mapv :rule-id findings)))
       (is (= "src/domain/orders/internal.ts" (get-in findings [0 :evidence :to-path])))

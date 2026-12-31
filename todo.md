@@ -11,58 +11,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 2. Code Context Through Multimethods (`:contexts` with `:type`)
-
-Let rules send the model related code, such as a function's callees, through the existing `:contexts` / `:context` options. Each kind of context is a multimethod method, so anyone can add one from their own project without editing Solon.
-
-- [ ] **Define the multimethods (new public namespace `tech.thomascothran.solon.context`):**
-  - Both dispatch on the context spec's `:type`:
-    ```clojure
-    (defmulti build-context
-      "Return the data the model should see for one target."
-      (fn [spec _input] (:type spec)))   ; input: {:target :content :facts}
-
-    (defmulti required-capabilities
-      "Return the extractor capabilities this context needs."
-      :type)
-    (defmethod required-capabilities :default [_] #{})
-    ```
-  - `build-context` has no default method: an unknown `:type` is an error.
-  - Solon's own types are ordinary methods, with no separate built-in list: `:callees` and `:callers` (with `:hops`, default `1`) and `:ns-form`.
-  - `:callees` and `:callers` return each function's path, symbol, arglists, docstring, and source. Filtering and trimming are done by writing another method that calls `build-context`, not by adding options.
-- [ ] **Configure them as named contexts (`core/config.cljc`, `core/config/schema.cljc`):**
-  - Rules pick them by name alongside documents. Existing `:file`, `:files`, and `:text` contexts keep working unchanged:
-    ```clojure
-    {:contexts
-     {:helpers {:type :callees :hops 1}
-      :billing {:type :my.app.solon/billing-callees :hops 1}
-      :errors  {:file "docs/errors.md"}}
-     :rules
-     [{:id :handles-all-failures
-       :scope :fn
-       :context [:helpers :errors]
-       :questions {...}}]}
-    ```
-  - Pass every other key in the spec through to the method. In `solon.json`, `:type` is a string such as `"my.app.solon/billing-callees"`.
-- [ ] **Load methods from other projects (`api.clj`):**
-  - For a namespaced `:type`, `require` its namespace before dispatching: `:my.app.solon/billing-callees` loads `my.app.solon`, which must be on the classpath.
-  - A namespace that fails to load, or a `:type` with no method, is a config error (exit `2`) that names the context.
-- [ ] **Build context for each target (`core/facts.cljc`, `core/decisions.cljc`):**
-  - Add `required-capabilities` of each rule's contexts to the rule's own, so the whole repository is analyzed only when a context needs it, including in Git-scoped runs.
-  - Put each result under its name in `:state` `:context`. The cache and call sharing already compare the whole state.
-  - If a method throws, report an error for that rule and target, and do not call the model.
-  - Solon's methods must handle call cycles, return entries in a stable order, and leave out line and column numbers, so cache keys stay stable. Document that other methods must return the same output for the same input.
-- [ ] **Protect answer accuracy:**
-  - Code context is opt-in per rule. Related code is a strong distractor: in a one-off trial, adding a DB-writing caller to a pure function's state moved "Does this code perform I/O?" from 0.01 to 0.45.
-  - Document that questions on these rules should name `target.content` or `context.<name>` rather than say "this code" (naming `target.content` stayed at 0.01).
-- [ ] **Verify:**
-  - Extension test: a method defined in a test namespace outside Solon's own namespaces, loaded from config by its `:type`, that also calls `build-context` for `:callees`.
-  - Tests for `:callees` and `:callers` across Clojure, JS/TS, and Java, one and several hops, call cycles, `:ns-form`, cache invalidation when a callee changes, Git-scoped runs, no whole-repository analysis when no context needs it, and each error case.
-  - Document the multimethods in the README and `docs/design.md`.
-
----
-
-## 3. Barriers / Sanitizers for `:graph` Rules (`:barrier` / `:stop-when`)
+## 2. Barriers / Sanitizers for `:graph` Rules (`:barrier` / `:stop-when`)
 
 - [ ] **Config schema & validation (`core/config.cljc`):**
   - Extend `:graph` rule specs with an optional `:barrier` (or `:stop-when`) clause supporting:
@@ -76,7 +25,7 @@ Let rules send the model related code, such as a function's callees, through the
 
 ---
 
-## 4. Fixture-Based Rule Calibration (`solon calibrate` / `:examples`)
+## 3. Fixture-Based Rule Calibration (`solon calibrate` / `:examples`)
 
 - [ ] **Fixture declarations (`core/config.cljc`):**
   - Support labeled rule examples inline (`:examples {:pass [...] :fail [...]}`) or via external fixture directories/files (`:fixtures "solon-fixtures/<rule-id>"`), supporting both `:file` and symbol-scoped targets.
@@ -89,7 +38,7 @@ Let rules send the model related code, such as a function's callees, through the
 
 ---
 
-## 5. SARIF Output Format (`--format sarif`)
+## 4. SARIF Output Format (`--format sarif`)
 
 - [ ] **SARIF 2.1.0 formatter (`core/report.cljc`, `cli.clj`, `api.clj`):**
   - Add `:sarif` to `report/valid-formats` and wire `--format sarif` through `cli.clj` and `api.clj`.
@@ -102,7 +51,7 @@ Let rules send the model related code, such as a function's callees, through the
 
 ---
 
-## 6. Fast `--files` Target Flag & Coding-Agent Hook Mode
+## 5. Fast `--files` Target Flag & Coding-Agent Hook Mode
 
 - [ ] **Explicit file-list scoping (`cli.clj`, `api.clj`, `host/fs.clj`):**
   - Add `--files <path...>` (repeatable or comma/space-separated) to `cli.clj` and `:files` option to `api/check!`.
@@ -115,7 +64,7 @@ Let rules send the model related code, such as a function's callees, through the
 
 ---
 
-## 7. Config Files in Other Parts of the Repository (`:include-configs`)
+## 6. Config Files in Other Parts of the Repository (`:include-configs`)
 
 - [ ] **Load and merge included configs (`api.clj`, `core/config.cljc`):**
   - Let the top-level config name other `solon.edn` / `solon.json` files, by path or glob, and merge them into one config before validation, e.g.:

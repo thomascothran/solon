@@ -251,7 +251,7 @@ Solon distinguishes between **what is being reviewed** and **extra background co
 
 - **Target `:scope` (Phase 1):** Selects the unit under review—defaulting to `:file`, with finer granularities such as `:public-fn`, `:fn`, and `:docstring`.
 - **Call-filtered selection (`:calls`):** Semantic rules may add `:calls ["foo.bar/baz" ...]` to select a function in matched `:files` iff it directly uses at least one matching qualified var pattern (OR semantics, reusing `core/selector/var-matches-pattern?`). When `:calls` is specified, `:scope` defaults to `:fn` (also allowing `:public-fn` and `:docstring`, excluding namespace docstrings), and only `:clojure/symbols` + `:clojure/var-usages` are extracted on matched files without triggering full-repo `:clojure/graph` loading.
-- **Extra context (future phase):** Allows a narrower target to be evaluated in light of additional surrounding code (for example, reviewing a `:public-fn` in light of its enclosing namespace, its `ns` requires, or a paired `schema.clj`). Extra context is intentionally kept separate from target `:scope` in the design so it can be layered on cleanly after the initial implementation phase without overloading `:scope`.
+- **Extra context:** Allows a narrower target to be evaluated in light of documents or surrounding code, without overloading `:scope`. See [Code Context](#code-context-contexts-with-type).
 
 ```lsc
 lsc-alpha universal
@@ -342,6 +342,49 @@ lsc-alpha universal
     host ->> caller: context_error(exit_2)
   end
 ```
+
+### Code Context (`:contexts` with `:type`)
+
+A context spec with a `:type` is built from the code, once per target. Two multimethods in `tech.thomascothran.solon.context` dispatch on `:type`: `build-context` returns what the model sees, and `required-capabilities` says what analysis that needs.
+
+- **Open by design:** Solon's own types (`:callees`, `:callers`, `:ns-form`) are ordinary methods, and nothing in Solon lists them. Filtering or trimming a context is another method that calls `build-context`, not an option on Solon's types.
+- **Loading (`api.clj`):** the core stays free of I/O, so the API loads the namespace of a namespaced `:type` before extraction and rejects types without a method.
+- **Cost:** a rule's capabilities include those of its contexts, so the whole repository is analyzed only when a context needs `:clojure/graph`. All targets share one lazily computed call index.
+- **Call graph (`core/graph.cljc`):** shared by code contexts and `:graph` rules.
+
+```lsc
+lsc-alpha universal
+  title Code context for one target
+  accDescr: Whenever a caller runs Solon with a code context, the API loads the namespace of its type and rejects the config if there is no method. Otherwise the API gives the engine the facts the context's capabilities ask for, and the engine has the method build the context for the target. A built context goes to the decision model with the target, and a context that cannot be built is reported as an error without asking the model.
+
+  actor caller as "Caller (CLI / API)"
+  participant api as "Solon API"
+  participant engine as "Pavlov Engine"
+  participant method as "Context Method"
+  participant model as "Decision Model"
+
+  var api.method_found: bool
+  var method.built: bool
+
+  activation on caller ->> api: check(config_with_code_context)
+
+  if api: method_found
+    api ->> engine: run(facts_for_required_capabilities)
+    engine ->> method: build_context(spec, target)
+    if method: built
+      method ->> engine: context_data
+      engine ->> model: evaluate(target_and_context, questions)
+      model ->> engine: calibrated_answers
+    else
+      method ->> engine: context_error
+    end
+    engine ->> caller: report(verdicts, exit_status)
+  else
+    api ->> caller: config_error(exit_2)
+  end
+```
+
+The chart shows an uncached target.
 
 ---
 
@@ -450,7 +493,7 @@ lsc-alpha universal
 
 ## Open Design Areas (To Be Iterated)
 
-- **Configuration schema details** — Exact syntax for reusable catalogs, deterministic rule declarations, provider/cache configuration, and Phase 2 extra-context declarations.
+- **Configuration schema details** — Exact syntax for reusable catalogs, deterministic rule declarations, and provider/cache configuration.
 - **Rule & Pavlov bthread compilation** — Event taxonomy, bthread lifecycle, gating/short-circuiting semantics, and plugin registration.
 - **Codebase fact model & extractor contract** — Normalized schemas for files, module/require graphs, call graphs, AST/source slices, and cross-file pairings.
 - **Decision-model provider & cache contracts** — Typed question/response schemas, context-budget enforcement, and content-hash keying.

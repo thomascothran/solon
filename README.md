@@ -231,6 +231,56 @@ Solon supports full symbol, import, Javadoc, typed-receiver call-usage, module-e
 - Globbed `:files [...]` contexts resolve to a map keyed by normalized repo-relative path (e.g. `"docs/adr/0001-cqrs.md"`).
 - Context files are loaded from the **same source** as target code (`--commit`, `--base`, `--diff`, `--staged`, or working tree), included in the SHA-256 disk cache key (editing a doc invalidates only rules that attach it), and fail closed (exit `2`) if missing, empty, or outside `--root`.
 
+#### Code Context (`:contexts` with `:type`)
+
+A rule can also show the model code related to the function it checks:
+
+```clojure
+{:contexts {:helpers {:type :callees :hops 1}
+            :errors  {:file "docs/errors.md"}}
+ :rules [{:id :handles-all-failures
+          :files ["src/**/*.clj"]
+          :scope :fn
+          :context [:helpers :errors]
+          :questions {:unhandled {:type :noul
+                                  :ask "Can a function in context.helpers fail in a way target.content does not handle?"
+                                  :fail [:>= 0.80]}}}]}
+```
+
+| `:type` | What the model sees | Needs |
+| :--- | :--- | :--- |
+| `:callees` | Functions the target calls, up to `:hops` calls away (default `1`): each one's `:path`, `:symbol`, `:arglists`, `:doc`, and `:source` | A function target; analyzes the whole repository |
+| `:callers` | Functions that call the target, in the same form | A function target; analyzes the whole repository |
+| `:ns-form` | The source of the target's `ns` form | A Clojure file |
+
+`:callees` and `:callers` work in Clojure, JS/TS, and Java. They cover functions defined in the repository, not libraries. A file that cannot be parsed contributes no functions.
+
+Like `:graph` rules, they analyze every supported language in the repository, so one stray `.js` file in a Clojure project needs `node` and `typescript`. List such files under `:ignore` if they don't matter.
+
+**Ask about `target.content` or `context.<name>`, not "this code".** Related code distracts decision models: in one trial, showing a caller that writes to a database moved "Does this code perform I/O?" from 0.01 to 0.45 for a pure function. The same question about `target.content` stayed at 0.01.
+
+**Adding your own type.** Each type is a method of `build-context` in `tech.thomascothran.solon.context`, so you can add one from your own project:
+
+```clojure
+(ns my.app.solon
+  (:require [clojure.string :as str]
+            [tech.thomascothran.solon.context :as context]))
+
+;; Only the callees in src/billing/
+(defmethod context/required-capabilities ::billing-callees [_]
+  (context/required-capabilities {:type :callees}))
+
+(defmethod context/build-context ::billing-callees
+  [spec input]
+  (filterv #(str/starts-with? (:path %) "src/billing/")
+           (context/build-context (assoc spec :type :callees) input)))
+```
+
+- Use it as `{:type :my.app.solon/billing-callees}`, or `"my.app.solon/billing-callees"` in `solon.json`. Solon loads `my.app.solon`, which must be on the classpath. If it does not load, or has no such method, that is a config error (exit `2`).
+- `build-context` receives the context's own map, with any other keys you put in it, and `{:target :content :facts}`. See its docstring for what `:facts` holds.
+- `required-capabilities` says what code analysis the method needs. Leave it out if the method only reads `:target` and `:content`.
+- Return plain data, the same for the same input, without line numbers: it is part of the cache key. If a method throws, that check fails with `:solon/context-error` and the model is not asked.
+
 #### Deterministic & Hybrid Transitive Graph Rules (`:check`, `:graph`)
 
 - **Deterministic rules (`:check`):** Require no provider or API key and report exact `path:line:col (symbol)` violation sites. `:forbid-patterns` runs regex checks (`:forbid` with optional line-level `:allow` overrides, validated at config load) across `:file` (any file extension, zero `clj-kondo` invocation), `:fn`, `:public-fn`, or `:docstring` scopes.

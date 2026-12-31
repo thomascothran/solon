@@ -74,14 +74,26 @@
 
 (def valid-context-spec-keys #{:file :files :text})
 
+(defn code-context?
+  "True when context SPEC is built from the code by a
+   tech.thomascothran.solon.context method, rather than read from a document."
+  [spec]
+  (contains? spec :type))
+
 (defn- validate-context-spec
   [spec path-label]
   (cond
     (not (map? spec))
-    {:errors [(str path-label " must be a context spec map ({:file ...}, {:files ...}, or {:text ...})")]}
+    {:errors [(str path-label " must be a context spec map ({:file ...}, {:files ...}, {:text ...}, or {:type ...})")]}
 
     (empty? spec)
     {:errors [(str path-label " cannot be an empty context spec map")]}
+
+    ;; The other keys belong to the method for this :type.
+    (code-context? spec)
+    (if (non-blank-keyword? (:type spec))
+      {:spec spec :errors []}
+      {:errors [(str path-label " :type must be a non-blank keyword (got " (pr-str (:type spec)) ")")]})
 
     :else
     (let [unknown (remove valid-context-spec-keys (keys spec))
@@ -91,7 +103,7 @@
         {:errors [(str path-label " has unknown keys: " (pr-str (vec unknown)))]}
 
         (not= 1 (count source-ks))
-        {:errors [(str path-label " must specify exactly one of :file, :files, or :text")]}
+        {:errors [(str path-label " must specify exactly one of :file, :files, :text, or :type")]}
 
         :else
         (let [k (first source-ks)
@@ -965,16 +977,19 @@
      :errors [":policy must be a qualified symbol, function, or map {:router <sym-or-fn> :config {...}}"]}))
 
 (defn required-context-specs
-  "Return the ordered distinct vector of context specs referenced by rules in RESOLVED-CONFIG."
+  "Return the ordered distinct vector of document context specs referenced by rules
+   in RESOLVED-CONFIG. Code contexts are not included: they are built per target."
   [resolved-config]
   (->> (:rules resolved-config)
        (mapcat (fn [rule] (vals (:context rule))))
+       (remove code-context?)
        distinct
        vec))
 
 (defn resolve-rule-context
-  "Resolve a rule's :context map {ctx-key -> context-spec} against RESOLVED-CONTEXTS
-   (a map of {context-spec -> resolved-value}). Inline {:text ...} specs resolve purely.
+  "Resolve the documents in a rule's :context map {ctx-key -> context-spec} against
+   RESOLVED-CONTEXTS (a map of {context-spec -> resolved-value}). Inline {:text ...}
+   specs resolve purely. Code contexts are left out: they are built per target.
    Returns nil when RULE has no :context. Fails closed with {:type :solon/context-error}
    if any external context spec was not resolved."
   [rule resolved-contexts]
@@ -995,7 +1010,7 @@
                                     :rule-id (:id rule)
                                     :context-key k
                                     :spec spec})))))
-          ctx-specs)))
+          (remove (comp code-context? val) ctx-specs))))
 
 (defn resolve-config
   "Validate and resolve a Solon config map (expanding :catalogs, :contexts,

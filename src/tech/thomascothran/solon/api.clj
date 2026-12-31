@@ -10,9 +10,11 @@
    - check!             Run Solon against a project root and return structured results"
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
+            [clojure.string :as str]
             [tech.thomascothran.pavlov.ai :as ai]
             [tech.thomascothran.pavlov.ai.provider :as ai-provider]
             [tech.thomascothran.solon.cache.fs :as cache-fs]
+            [tech.thomascothran.solon.context :as context]
             [tech.thomascothran.solon.core.config :as config]
             [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.engine :as engine]
@@ -360,6 +362,44 @@
     {:policy-fn eff-fn
      :policy-config eff-cfg}))
 
+(defn- code-context-error
+  "Load the namespace of a namespaced context :type unless it already has a method.
+   Return a message when the type still has none, else nil."
+  [label {:keys [type]}]
+  (let [ns-sym (some-> (namespace type) symbol)
+        method? #(some? (get-method context/build-context type))
+        load-error (when (and ns-sym (not (method?)))
+                     (try
+                       (require ns-sym)
+                       nil
+                       (catch Throwable e
+                         (str label " :type " type ": could not load namespace " ns-sym
+                              ": " (or (ex-message e) (str e))))))]
+    (cond
+      load-error load-error
+      (not (method?)) (str label " :type " type " has no "
+                           "tech.thomascothran.solon.context/build-context method"))))
+
+(defn- load-code-contexts!
+  "Load the methods for every code context in RESOLVED-CONFIG, or throw
+   :solon/invalid-config naming each context whose method is missing."
+  [{:keys [contexts rules]}]
+  (let [declared (concat (for [[id spec] contexts]
+                           [(str ":contexts " id) spec])
+                         (for [rule rules
+                               [id spec] (:context rule)
+                               :when (not (some #{spec} (vals contexts)))]
+                           [(str "Rule " (:id rule) " :context " id) spec]))
+        errors (into []
+                     (keep (fn [[label spec]]
+                             (when (config/code-context? spec)
+                               (code-context-error label spec))))
+                     declared)]
+    (when (seq errors)
+      (throw (ex-info (str "Invalid Solon configuration:\n- " (str/join "\n- " errors))
+                      {:type :solon/invalid-config
+                       :errors errors})))))
+
 (defn- rules-need-model?
   [resolved-config]
   (boolean (some #(not (rules/deterministic-rule? %)) (:rules resolved-config))))
@@ -432,6 +472,7 @@
                       (nil? config) (load-config {:root root})
                       :else (throw-invalid-config-arg!
                              ":config must be a config map, a path string, or nil" config))
+           _ (load-code-contexts! resolved)
            resolved-plugins (resolve-plugins! (:plugins resolved) plugins)
            {eff-policy-fn :policy-fn eff-policy-cfg :policy-config}
            (resolve-policy! resolved policy-fn policy-config)
