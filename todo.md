@@ -11,25 +11,54 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 2. Configurable N-Hop Graph Context Injection (`:include-context`)
+## 2. Code Context Through Multimethods (`:contexts` with `:type`)
 
-- [ ] **Config schema & validation (`core/config.cljc`, `core/facts.cljc`):**
-  - Add opt-in `:include-context` on symbol-scoped rules (`:public-fn`, `:fn`, `:docstring`), e.g.:
+Let rules send the model related code, such as a function's callees, through the existing `:contexts` / `:context` options. Each kind of context is a multimethod method, so anyone can add one from their own project without editing Solon.
+
+- [ ] **Define the multimethods (new public namespace `tech.thomascothran.solon.context`):**
+  - Both dispatch on the context spec's `:type`:
     ```clojure
-    :include-context {:ns-form? true
-                      :callees {:hops 1 :signatures-only? true}
-                      :callers {:hops 0}}
+    (defmulti build-context
+      "Return the data the model should see for one target."
+      (fn [spec _input] (:type spec)))   ; input: {:target :content :facts}
+
+    (defmulti required-capabilities
+      "Return the extractor capabilities this context needs."
+      :type)
+    (defmethod required-capabilities :default [_] #{})
     ```
-  - Make hop depth configurable via `:hops` (defaulting to `1` when `:callees`/`:callers` is enabled, supporting `0..N`), with format controls (`:signatures-only?`, `:docstrings-only?`, or full body) to keep payload size tight on deeper hops.
-  - Derive required extractor graph capabilities automatically (`core/facts.cljc`) so rules using `:include-context` request surrounding graph facts in Git-scoped runs too.
+  - `build-context` has no default method: an unknown `:type` is an error.
+  - Solon's own types are ordinary methods, with no separate built-in list: `:callees` and `:callers` (with `:hops`, default `1`) and `:ns-form`.
+  - `:callees` and `:callers` return each function's path, symbol, arglists, docstring, and source. Filtering and trimming are done by writing another method that calls `build-context`, not by adding options.
+- [ ] **Configure them as named contexts (`core/config.cljc`, `core/config/schema.cljc`):**
+  - Rules pick them by name alongside documents. Existing `:file`, `:files`, and `:text` contexts keep working unchanged:
+    ```clojure
+    {:contexts
+     {:helpers {:type :callees :hops 1}
+      :billing {:type :my.app.solon/billing-callees :hops 1}
+      :errors  {:file "docs/errors.md"}}
+     :rules
+     [{:id :handles-all-failures
+       :scope :fn
+       :context [:helpers :errors]
+       :questions {...}}]}
+    ```
+  - Pass every other key in the spec through to the method. In `solon.json`, `:type` is a string such as `"my.app.solon/billing-callees"`.
+- [ ] **Load methods from other projects (`api.clj`):**
+  - For a namespaced `:type`, `require` its namespace before dispatching: `:my.app.solon/billing-callees` loads `my.app.solon`, which must be on the classpath.
+  - A namespace that fails to load, or a `:type` with no method, is a config error (exit `2`) that names the context.
+- [ ] **Build context for each target (`core/facts.cljc`, `core/decisions.cljc`):**
+  - Add `required-capabilities` of each rule's contexts to the rule's own, so the whole repository is analyzed only when a context needs it, including in Git-scoped runs.
+  - Put each result under its name in `:state` `:context`. The cache and call sharing already compare the whole state.
+  - If a method throws, report an error for that rule and target, and do not call the model.
+  - Solon's methods must handle call cycles, return entries in a stable order, and leave out line and column numbers, so cache keys stay stable. Document that other methods must return the same output for the same input.
 - [ ] **Protect answer accuracy:**
-  - Keep `:include-context` opt-in per rule. Related code is a strong distractor: in a one-off trial, adding a DB-writing caller to a pure function's state moved "Does this code perform I/O?" from 0.01 to 0.45.
-  - Document that questions on these rules should name `target.content` rather than say "this code" (that wording stayed at 0.01), and consider a config warning.
-- [ ] **Deterministic graph context builder (`core/rules.cljc`, `core/decisions.cljc`):**
-  - Traverse normalized `:definitions` and `:var-usages` across Clojure, JS/TS, and Java with cycle protection (`visited` set), hop-distance metadata, and canonical deterministic sorting (so SHA-256 cache keys stay stable).
-  - Attach the extracted structural context cleanly inside the structured `:state` sent to the decision model (omitting volatile line/column numbers from cached state) and enforce fail-closed budget checks without silent truncation.
+  - Code context is opt-in per rule. Related code is a strong distractor: in a one-off trial, adding a DB-writing caller to a pure function's state moved "Does this code perform I/O?" from 0.01 to 0.45.
+  - Document that questions on these rules should name `target.content` or `context.<name>` rather than say "this code" (naming `target.content` stayed at 0.01).
 - [ ] **Verify:**
-  - Unit + integration tests across Clojure, JS/TS, and Java covering: `:ns-form?`, 1-hop vs multi-hop `:callees`/`:callers`, cyclic call graphs, `:signatures-only?` vs full source, cache invalidation when a callee changes, Git-scoped surrounding graph loading, and budget overflow fail-closed behavior.
+  - Extension test: a method defined in a test namespace outside Solon's own namespaces, loaded from config by its `:type`, that also calls `build-context` for `:callees`.
+  - Tests for `:callees` and `:callers` across Clojure, JS/TS, and Java, one and several hops, call cycles, `:ns-form`, cache invalidation when a callee changes, Git-scoped runs, no whole-repository analysis when no context needs it, and each error case.
+  - Document the multimethods in the README and `docs/design.md`.
 
 ---
 
@@ -77,7 +106,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 - [ ] **Explicit file-list scoping (`cli.clj`, `api.clj`, `host/fs.clj`):**
   - Add `--files <path...>` (repeatable or comma/space-separated) to `cli.clj` and `:files` option to `api/check!`.
-  - Evaluate only the specified files (validating safe repo-relative paths inside `--root` and respecting `.gitignore` / `:ignore`), loading surrounding files only when an active rule requires graph capabilities (`:graph`, `:module-encapsulation`, `:include-context`).
+  - Evaluate only the specified files (validating safe repo-relative paths inside `--root` and respecting `.gitignore` / `:ignore`), loading surrounding files only when an active rule requires graph capabilities (`:graph`, `:module-encapsulation`, or a context such as `:callees`).
   - Reject invalid combinations with Git scope flags (`--commit`, `--diff`, `--base`, `--working`, `--staged`) fail-closed with exit `2`.
 - [ ] **Coding-agent post-edit hook docs/recipe (`README.md` / `examples/`):**
   - Document a lightweight `PostToolUse` hook adapter (Claude Code / Codex) invoking `bb solon --files <edited-file> --format json` for sub-second post-edit guardrails.
