@@ -11,34 +11,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 2. Barriers / Sanitizers for `:graph` Rules (`:barrier` / `:stop-when`)
-
-- [ ] **Config schema & validation (`core/config.cljc`):**
-  - Extend `:graph` rule specs with an optional `:barrier` (or `:stop-when`) clause supporting:
-    - **Deterministic barriers:** matching approved call guards (e.g. `:calls ["app.auth/require-role!"]`), namespace/path boundary patterns (`:ns`, `:files`), or symbol name patterns (`:names`).
-    - **Semantic decision-model barriers:** a typed question + predicate (e.g. *"Does this function isolate, validate, or translate the downstream side effect behind an approved boundary?"*) evaluated lazily only on candidate intermediate nodes along paths reaching a flagged leaf.
-- [ ] **Barrier-aware BFS propagation (`core/rules.cljc`, `core/engine/graph_rule.cljc`):**
-  - Stop propagation along edges that pass through a satisfied barrier node, while still reporting any *unbarriered* shortest-path `:trace` from root to flagged leaf (e.g. if one path is guarded and a sibling path bypasses the guard, report the unguarded path).
-  - Reuse per-question caching, coalescing, and fail-closed budget checks for semantic barrier evaluations.
-- [ ] **Verify:**
-  - Unit, Pavlov model-checking, and E2E tests covering: deterministic barriers, semantic barriers, diamond graphs (one guarded path + one unguarded path), cycle handling, and shortest-path `:trace` accuracy across `:edges :require` and `:edges :call`.
-
----
-
-## 3. Fixture-Based Rule Calibration (`solon calibrate` / `:examples`)
-
-- [ ] **Fixture declarations (`core/config.cljc`):**
-  - Support labeled rule examples inline (`:examples {:pass [...] :fail [...]}`) or via external fixture directories/files (`:fixtures "solon-fixtures/<rule-id>"`), supporting both `:file` and symbol-scoped targets.
-- [ ] **Calibration runner & reporting (`core/calibrate.cljc`, `api.clj`, `cli.clj`):**
-  - Add `solon/calibrate!` and `bb solon calibrate` (or `--calibrate`) to evaluate declared fixtures against the configured decision model/provider.
-  - Compute per-rule and per-question score distributions, true/false positives & negatives, precision/recall, separation margins, and flag miscalibrated `:warn`/`:fail` thresholds (with suggested cutoffs when classes are separable).
-  - Exit non-zero when fixtures fail expected verdicts so calibration can run in CI when tuning `:ask` prompts or upgrading models (e.g. `jev-1.14` → `jev-1.16`).
-- [ ] **Verify:**
-  - Deterministic mock-provider unit tests + CLI tests covering passing/failing fixtures, threshold recommendations, `:noul`/`:choice`/`:score` + compound `:verdict` rules, and fail-closed invalid fixture errors.
-
----
-
-## 4. SARIF Output Format (`--format sarif`)
+## 2. SARIF Output Format (`--format sarif`)
 
 - [ ] **SARIF 2.1.0 formatter (`core/report.cljc`, `cli.clj`, `api.clj`):**
   - Add `:sarif` to `report/valid-formats` and wire `--format sarif` through `cli.clj` and `api.clj`.
@@ -51,7 +24,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 5. Fast `--files` Target Flag & Coding-Agent Hook Mode
+## 3. Fast `--files` Target Flag & Coding-Agent Hook Mode
 
 - [ ] **Explicit file-list scoping (`cli.clj`, `api.clj`, `host/fs.clj`):**
   - Add `--files <path...>` (repeatable or comma/space-separated) to `cli.clj` and `:files` option to `api/check!`.
@@ -64,7 +37,7 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 
 ---
 
-## 6. Config Files in Other Parts of the Repository (`:include-configs`)
+## 4. Config Files in Other Parts of the Repository (`:include-configs`)
 
 - [ ] **Load and merge included configs (`api.clj`, `core/config.cljc`):**
   - Let the top-level config name other `solon.edn` / `solon.json` files, by path or glob, and merge them into one config before validation, e.g.:
@@ -82,6 +55,33 @@ Prioritized roadmap of features and improvements, ordered by implementation sequ
 - [ ] **Fail closed:** a missing or invalid file, a glob that matches nothing, or a path outside `--root` is a config error (exit `2`) that names the file.
 - [ ] **Verify:**
   - Tests covering EDN and JSON includes, globs, relative paths, name clashes, each fail-closed case, and Git-scoped runs, plus the published JSON Schema and README.
+
+---
+
+## 5. Barriers / Sanitizers for `:graph` Rules (`:barrier` / `:stop-when`)
+
+- [ ] **Config schema & validation (`core/config.cljc`):**
+  - Extend `:graph` rule specs with an optional `:barrier` (or `:stop-when`) clause supporting:
+    - **Deterministic barriers:** matching approved call guards (e.g. `:calls ["app.auth/require-role!"]`), namespace/path boundary patterns (`:ns`, `:files`), or symbol name patterns (`:names`).
+    - **Semantic decision-model barriers:** a typed question + predicate (e.g. *"Does this function isolate, validate, or translate the downstream side effect behind an approved boundary?"*) evaluated lazily only on candidate intermediate nodes along paths reaching a flagged leaf.
+- [ ] **Barrier-aware BFS propagation (`core/rules.cljc`, `core/engine/graph_rule.cljc`):**
+  - Stop propagation along edges that pass through a satisfied barrier node, while still reporting any *unbarriered* shortest-path `:trace` from root to flagged leaf (e.g. if one path is guarded and a sibling path bypasses the guard, report the unguarded path).
+  - Reuse per-question caching, coalescing, and fail-closed budget checks for semantic barrier evaluations.
+- [ ] **Verify:**
+  - Unit, Pavlov model-checking, and E2E tests covering: deterministic barriers, semantic barriers, diamond graphs (one guarded path + one unguarded path), cycle handling, and shortest-path `:trace` accuracy across `:edges :require` and `:edges :call`.
+
+---
+
+## 6. Fixture-Based Rule Calibration (`solon calibrate` / `:examples`)
+
+- [ ] **Fixture declarations (`core/config.cljc`):**
+  - Support labeled rule examples inline (`:examples {:pass [...] :fail [...]}`) or via external fixture directories/files (`:fixtures "solon-fixtures/<rule-id>"`), supporting both `:file` and symbol-scoped targets.
+- [ ] **Calibration runner & reporting (`core/calibrate.cljc`, `api.clj`, `cli.clj`):**
+  - Add `solon/calibrate!` and `bb solon calibrate` (or `--calibrate`) to evaluate declared fixtures against the configured decision model/provider.
+  - Compute per-rule and per-question score distributions, true/false positives & negatives, precision/recall, separation margins, and flag miscalibrated `:warn`/`:fail` thresholds (with suggested cutoffs when classes are separable).
+  - Exit non-zero when fixtures fail expected verdicts so calibration can run in CI when tuning `:ask` prompts or upgrading models (e.g. `jev-1.14` → `jev-1.16`).
+- [ ] **Verify:**
+  - Deterministic mock-provider unit tests + CLI tests covering passing/failing fixtures, threshold recommendations, `:noul`/`:choice`/`:score` + compound `:verdict` rules, and fail-closed invalid fixture errors.
 
 ---
 
