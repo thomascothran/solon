@@ -1,14 +1,15 @@
 (ns tech.thomascothran.solon.core.report
-  "Pure multi-format reporters (terminal, Markdown, EDN, JSON) for Solon policy
+  "Pure multi-format reporters (terminal, Markdown, EDN, JSON, SARIF) for Solon policy
    results and findings."
   (:require [clojure.string :as str]
+            [tech.thomascothran.solon.core.sarif :as sarif]
             #?(:clj [clojure.pprint :as pprint])
             #?(:clj [tech.thomascothran.pavlov.ai.json :as json])))
 
 (def report-schema-version 1)
 
 (def valid-formats
-  #{:terminal :markdown :edn :json})
+  #{:terminal :markdown :edn :json :sarif})
 
 (defn- fmt-num
   [n]
@@ -375,16 +376,26 @@
 
     :else x))
 
+(defn- write-json
+  [data]
+  #?(:clj (json/write-str (json-friendly data))
+     :cljs (js/JSON.stringify (clj->js (json-friendly data)))))
+
 (defn format-json
   "Render a policy-result map as a canonical JSON string."
   ([policy-result] (format-json policy-result {}))
   ([policy-result opts]
-   (let [data (json-friendly (report-data policy-result opts))]
-     #?(:clj (json/write-str data)
-        :cljs (js/JSON.stringify (clj->js data))))))
+   (write-json (report-data policy-result opts))))
+
+(defn format-sarif
+  "Render a policy-result map as a SARIF 2.1.0 JSON string. OPTS may include the
+   resolved :config and a :path-prefix (see sarif/sarif-log)."
+  ([policy-result] (format-sarif policy-result {}))
+  ([policy-result opts]
+   (write-json (sarif/sarif-log (report-data policy-result opts) opts))))
 
 (defn formatter-for
-  "Return the 2-arity formatter function for FMT (:terminal, :markdown, :edn, :json)."
+  "Return the 2-arity formatter function for FMT (one of valid-formats)."
   [fmt]
   (let [k (keyword (or fmt :terminal))]
     (case k
@@ -392,13 +403,14 @@
       :markdown format-markdown
       :edn      format-edn
       :json     format-json
+      :sarif    format-sarif
       (throw (ex-info (str "Unsupported report format: " fmt
-                           " (expected one of :terminal, :markdown, :edn, :json)")
+                           " (expected one of :terminal, :markdown, :edn, :json, :sarif)")
                       {:type :solon/invalid-config
                        :format fmt})))))
 
 (defn format-report
-  "Format POLICY-RESULT using FMT (:terminal, :markdown, :edn, :json)."
+  "Format POLICY-RESULT using FMT (one of valid-formats)."
   ([fmt policy-result] (format-report fmt policy-result {}))
   ([fmt policy-result opts]
    ((formatter-for fmt) policy-result opts)))

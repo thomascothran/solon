@@ -444,65 +444,64 @@
     :else
     {:errors [(str path-label " :choice question requires :options map, sequence, or catalog keyword")]}))
 
+(defn- validate-gates
+  "Validate each predicate Q holds under GATES with (validate pred label)."
+  [q gates label validate]
+  (into []
+        (mapcat (fn [gate]
+                  (when (contains? q gate)
+                    (validate (get q gate) (str label " " gate)))))
+        gates))
+
+(defn- validate-noul-pred
+  [pred path-label]
+  (when-not (valid-comparison-pred? pred)
+    [(str path-label " must be a comparison vector like [:>= 0.80]")]))
+
 (defn- resolve-and-validate-question
-  [rule-id q-id q catalogs]
-  (let [label (str "Rule " rule-id " question " q-id)]
-    (if-not (map? q)
-      {:errors [(str label " must be a map")]}
-      (let [q-type (:type q)
-            base-errors (cond-> []
-                          (not (non-blank-keyword? q-id))
-                          (conj (str label " key must be a non-blank keyword"))
+  "Resolve question Q, whose predicates are under the keys GATES."
+  [label q-id q catalogs gates]
+  (if-not (map? q)
+    {:errors [(str label " must be a map")]}
+    (let [q-type (:type q)
+          base-errors (cond-> []
+                        (not (non-blank-keyword? q-id))
+                        (conj (str label " key must be a non-blank keyword"))
 
-                          (not (contains? valid-question-types q-type))
-                          (conj (str label " :type must be one of :noul, :score, :choice"))
+                        (not (contains? valid-question-types q-type))
+                        (conj (str label " :type must be one of :noul, :score, :choice"))
 
-                          (not (non-blank-string? (:ask q)))
-                          (conj (str label " requires a non-blank string :ask"))
+                        (not (non-blank-string? (:ask q)))
+                        (conj (str label " requires a non-blank string :ask"))
 
-                          (and (contains? q :message) (not (non-blank-string? (:message q))))
-                          (conj (str label " :message must be a non-blank string")))]
-        (if (seq base-errors)
-          {:errors base-errors}
-          (case q-type
-            :noul
-            (let [errs (cond-> []
-                         (and (contains? q :warn) (not (valid-comparison-pred? (:warn q))))
-                         (conj (str label " :warn must be a comparison vector like [:>= 0.50]"))
+                        (and (contains? q :message) (not (non-blank-string? (:message q))))
+                        (conj (str label " :message must be a non-blank string")))]
+      (if (seq base-errors)
+        {:errors base-errors}
+        (case q-type
+          :noul
+          {:question q :errors (validate-gates q gates label validate-noul-pred)}
 
-                         (and (contains? q :fail) (not (valid-comparison-pred? (:fail q))))
-                         (conj (str label " :fail must be a comparison vector like [:>= 0.80]")))]
-              {:question q :errors errs})
+          :score
+          (let [levels (:levels q)
+                errs (cond-> []
+                       (or (not (sequential? levels))
+                           (< (count levels) 2)
+                           (> (count levels) 10)
+                           (not (every? non-blank-string? levels)))
+                       (conj (str label " :levels must be a sequence of 2-10 non-blank strings"))
 
-            :score
-            (let [levels (:levels q)
-                  errs (cond-> []
-                         (or (not (sequential? levels))
-                             (< (count levels) 2)
-                             (> (count levels) 10)
-                             (not (every? non-blank-string? levels)))
-                         (conj (str label " :levels must be a sequence of 2-10 non-blank strings"))
+                       true
+                       (into (validate-gates q gates label validate-score-pred)))]
+            {:question (assoc q :levels (vec levels)) :errors errs})
 
-                         (contains? q :warn)
-                         (into (validate-score-pred (:warn q) (str label " :warn")))
-
-                         (contains? q :fail)
-                         (into (validate-score-pred (:fail q) (str label " :fail"))))]
-              {:question (assoc q :levels (vec levels)) :errors errs})
-
-            :choice
-            (let [{:keys [options errors]} (normalize-options (:options q) catalogs label)]
-              (if (seq errors)
-                {:errors errors}
-                (let [opt-keys (set (keys options))
-                      pred-errs (cond-> []
-                                  (contains? q :warn)
-                                  (into (validate-choice-pred (:warn q) (str label " :warn") opt-keys))
-
-                                  (contains? q :fail)
-                                  (into (validate-choice-pred (:fail q) (str label " :fail") opt-keys)))]
-                  {:question (assoc q :options options)
-                   :errors pred-errs})))))))))
+          :choice
+          (let [{:keys [options errors]} (normalize-options (:options q) catalogs label)]
+            (if (seq errors)
+              {:errors errors}
+              (let [opt-keys (set (keys options))]
+                {:question (assoc q :options options)
+                 :errors (validate-gates q gates label #(validate-choice-pred %1 %2 opt-keys))}))))))))
 
 (defn- non-empty-pattern-seq?
   [x]
@@ -662,16 +661,60 @@
                       (seq (:allow check)) (assoc :allow (vec (:allow check))))
              :errors errs}))))))
 
+(defn- validate-barrier-question
+  [question catalogs label]
+  (let [label (str label " :question")
+        {:keys [errors] :as res} (resolve-and-validate-question label :barrier question catalogs [:when])
+        unknown (when (map? question)
+                  (remove #{:type :ask :levels :options :when} (keys question)))]
+    (assoc res :errors
+           (cond-> (vec errors)
+             (seq unknown)
+             (conj (str label " has unknown keys: " (pr-str (vec unknown))))
+
+             (and (map? question) (not (contains? question :when)))
+             (conj (str label " requires :when, the answer that makes a function or file a barrier, like [:>= 0.80]"))))))
+
+(defn- validate-barrier
+  "Validate the :barrier of a :graph with EDGES. Its keys narrow each other: a
+   function or file must satisfy all of them to be a barrier."
+  [barrier edges catalogs label]
+  (let [label (str label " :graph :barrier")]
+    (if-not (and (map? barrier) (seq barrier))
+      {:errors [(str label " must be a non-empty map")]}
+      (let [pattern-keys [:calls :names :ns :files]
+            unknown (remove (set (conj pattern-keys :question)) (keys barrier))
+            question-res (when (contains? barrier :question)
+                           (validate-barrier-question (:question barrier) catalogs label))]
+        {:barrier (cond-> (into {}
+                                (map (fn [[k patterns]]
+                                       [k (if (sequential? patterns) (vec patterns) patterns)]))
+                                (select-keys barrier pattern-keys))
+                    question-res (assoc :question (:question question-res)))
+         :errors (-> []
+                     (cond-> (seq unknown)
+                       (conj (str label " has unknown keys: " (pr-str (vec unknown)))))
+                     (into (for [k pattern-keys
+                                 :when (and (contains? barrier k)
+                                            (not (non-empty-pattern-seq? (get barrier k))))]
+                             (str label " " k " must be a non-empty vector of pattern strings")))
+                     (into (for [k [:calls :names]
+                                 :when (and (contains? barrier k) (= :require edges))]
+                             (str label " " k " requires :edges :call; use :ns or :files with :edges :require")))
+                     (into (:errors question-res)))}))))
+
 (defn- validate-graph-spec
-  [graph scope-given label]
+  [graph scope-given catalogs label]
   (if-not (map? graph)
     {:errors [(str label " :graph must be a map")]}
-    (let [unknown (remove #{:edges :leaves :include-self :max-depth :propagate} (keys graph))
+    (let [unknown (remove #{:edges :leaves :include-self :max-depth :propagate :barrier} (keys graph))
           edges (or (:edges graph) :require)
           propagate (or (:propagate graph) :all)
           include-self? (if (contains? graph :include-self) (:include-self graph) true)
           max-depth (:max-depth graph)
           eff-scope (or scope-given (if (= edges :call) :fn :file))
+          barrier-res (when (contains? graph :barrier)
+                        (validate-barrier (:barrier graph) edges catalogs label))
           errs (cond-> []
                  (seq unknown)
                  (conj (str label " :graph has unknown keys: " (pr-str (vec unknown))))
@@ -695,14 +738,25 @@
                  (conj (str label " :graph with :edges :require requires :scope :file"))
 
                  (and (= edges :call) (not (contains? #{:fn :public-fn} eff-scope)))
-                 (conj (str label " :graph with :edges :call requires :scope :fn or :public-fn")))]
+                 (conj (str label " :graph with :edges :call requires :scope :fn or :public-fn"))
+
+                 true
+                 (into (:errors barrier-res)))]
       {:graph (cond-> {:edges edges
                        :include-self include-self?
                        :propagate propagate}
                 (some? max-depth) (assoc :max-depth max-depth)
-                (seq (:leaves graph)) (assoc :leaves (vec (:leaves graph))))
+                (seq (:leaves graph)) (assoc :leaves (vec (:leaves graph)))
+                barrier-res (assoc :barrier (:barrier barrier-res)))
        :scope eff-scope
        :errors errs})))
+
+(defn- misplaced-provider-errors
+  "Every rule in a run uses the same provider, so one set on RULE has no effect."
+  [rule label]
+  (when (contains? rule :provider)
+    [(str label " :provider cannot be set on a rule; set it at the top level of the config"
+          " (a rule can choose its own :model)")]))
 
 (defn- resolve-and-validate-rule
   [rule idx catalogs contexts]
@@ -770,7 +824,9 @@
                               (and (contains? rule :message) (not (non-blank-string? (:message rule))))
                               (conj (str label " :message must be a non-blank string")))
                 check-res (validate-deterministic-check (:check rule) label)
-                all-errors (into base-errors (:errors check-res))]
+                all-errors (-> base-errors
+                               (into (misplaced-provider-errors rule label))
+                               (into (:errors check-res)))]
             {:rule (when (empty? all-errors)
                      (cond-> (assoc rule
                                     :kind :deterministic
@@ -788,7 +844,7 @@
                 has-names? (contains? rule :names)
                 names-val (:names rule)
                 graph-res (when has-graph?
-                            (validate-graph-spec (:graph rule) (:scope rule) label))
+                            (validate-graph-spec (:graph rule) (:scope rule) catalogs label))
                 scope (cond
                         has-graph? (or (:scope graph-res) (:scope rule) :file)
                         (or has-calls? has-names?) (or (:scope rule) :fn)
@@ -834,12 +890,20 @@
                               (and (contains? rule :message) (not (non-blank-string? (:message rule))))
                               (conj (str label " :message must be a non-blank string"))
 
+                              (and (contains? rule :model) (not (non-blank-string? (:model rule))))
+                              (conj (str label " :model must be a non-blank string"))
+
+                              true
+                              (into (misplaced-provider-errors rule label))
+
                               (seq (:errors graph-res))
                               (into (:errors graph-res)))]
             (if (seq base-errors)
               {:errors base-errors}
               (let [q-results (map (fn [[q-id q]]
-                                     (assoc (resolve-and-validate-question rule-id q-id q catalogs)
+                                     (assoc (resolve-and-validate-question
+                                             (str "Rule " rule-id " question " q-id)
+                                             q-id q catalogs [:warn :fail])
                                             :q-id q-id))
                                    (:questions rule))
                     q-errors (vec (mapcat :errors q-results))
@@ -1012,111 +1076,198 @@
                                     :spec spec})))))
           (remove (comp code-context? val) ctx-specs))))
 
-(defn resolve-config
-  "Validate and resolve a Solon config map (expanding :catalogs, :contexts,
-   deterministic/graph rules, :plugins, and :policy references, and applying defaults).
-   Throws ex-info with {:type :solon/invalid-config :errors [...]} when invalid."
+(defn include-patterns
+  "Return the normalized :include-configs paths and globs of RAW-CONFIG.
+   Throws {:type :solon/invalid-config} when the value is malformed."
   [raw-config]
-  (when-not (map? raw-config)
-    (throw (ex-info "Solon config must be a map"
-                    {:type :solon/invalid-config
-                     :errors ["Top-level config must be a map"]})))
-  (let [catalogs (if (contains? raw-config :catalogs)
-                   (if (nil? (:catalogs raw-config)) {} (:catalogs raw-config))
-                   {})
-        ctx-res (resolve-and-validate-contexts (:contexts raw-config))
-        contexts (:contexts ctx-res)
-        plugins-res (resolve-and-validate-plugins (:plugins raw-config))
-        policy-res (resolve-and-validate-policy (:policy raw-config))
-        ignore (or (:ignore raw-config) default-ignore)
-        raw-prov (:provider raw-config)
-        provider (cond
-                   (nil? raw-prov) default-provider
-                   :else raw-prov)
-        cache-cfg (:cache raw-config)
-        raw-rules (if (contains? raw-config :rules) (:rules raw-config) [])
-        has-plugins? (boolean (seq (:plugins plugins-res)))
-        top-errors (cond-> []
-                     true
-                     (into (validate-catalogs catalogs))
+  (let [patterns (when (map? raw-config) (:include-configs raw-config))]
+    (when-not (or (nil? patterns)
+                  (and (sequential? patterns)
+                       (every? #(and (safe-relative-path? %)
+                                     (not (str/starts-with? (str/trim %) "!")))
+                               patterns)))
+      (let [error (str ":include-configs must be a vector of paths or globs inside the project root (got "
+                       (pr-str patterns) ")")]
+        (throw (ex-info (str "Invalid Solon configuration:\n- " error)
+                        {:type :solon/invalid-config
+                         :errors [error]}))))
+    (mapv normalize-rel-path patterns)))
 
-                     (seq (:errors ctx-res))
-                     (into (:errors ctx-res))
+(defn- in-file
+  "Prefix ERRORS with the included config file at PATH; the top-level config has none."
+  [path errors]
+  (if path
+    (mapv #(str path ": " %) errors)
+    errors))
 
-                     (seq (:errors plugins-res))
-                     (into (:errors plugins-res))
+(defn- clash-errors
+  "Return an error for each id defined by more than one of PARTS. IDS-FN returns
+   the ids that one part defines."
+  [parts label ids-fn]
+  (->> parts
+       (mapcat (fn [{:keys [path config]}]
+                 (map #(vector % (or path "the top-level config")) (distinct (ids-fn config)))))
+       (group-by first)
+       (keep (fn [[id entries]]
+               (when (next entries)
+                 (str label " " (pr-str id) " is defined in more than one config: "
+                      (str/join ", " (map second entries))))))
+       sort
+       vec))
 
-                     (seq (:errors policy-res))
-                     (into (:errors policy-res))
+(defn- section-ids
+  "Return a function from a config to the ids in its section K: the keys of a map,
+   or the :id of each entry of a sequence."
+  [k]
+  (fn [config]
+    (let [section (get config k)]
+      (cond
+        (map? section)        (keys section)
+        (sequential? section) (keep #(when (map? %) (:id %)) section)
+        :else                 []))))
 
-                     (or (not (sequential? ignore))
-                         (not (every? non-blank-string? ignore)))
-                     (conj ":ignore must be a sequence of non-blank pattern strings")
+(defn- merge-sections
+  "Merge the map section K of all PARTS, skipping any that is not a map."
+  [parts k]
+  (into {} (comp (map (comp k :config)) (filter map?)) parts))
 
-                     (not (sequential? raw-rules))
-                     (conj ":rules must be a vector of rule maps")
-
-                     (and (sequential? raw-rules) (empty? raw-rules) (not has-plugins?))
-                     (conj ":rules must be a non-empty vector of rule maps (unless :plugins is non-empty)")
-
-                     (not (map? provider))
-                     (conj ":provider must be a map")
-
-                     (and (some? cache-cfg) (not (map? cache-cfg)))
-                     (conj ":cache must be a map (e.g. {:enabled true :dir \".solon-cache\"})")
-
-                     (map? cache-cfg)
-                     (into (let [unknown (remove #{:enabled :dir} (keys cache-cfg))]
-                             (cond-> []
-                               (seq unknown)
-                               (conj (str ":cache has unknown keys: " (pr-str (vec unknown))))
-
-                               (and (contains? cache-cfg :enabled)
-                                    (not (boolean? (:enabled cache-cfg))))
-                               (conj ":cache :enabled must be a boolean")
-
-                               (and (contains? cache-cfg :dir)
-                                    (not (non-blank-string? (:dir cache-cfg))))
-                               (conj ":cache :dir must be a non-blank string")))))
+(defn- resolve-part
+  "Resolve the :rules and :plugins of one config file against the merged CATALOGS
+   and CONTEXTS. Returns {:rules :plugins :errors}, with errors naming the file."
+  [{:keys [path config errors]} catalogs contexts]
+  (let [raw-rules (:rules config [])
+        plugins-res (resolve-and-validate-plugins (:plugins config))
         rule-results (when (sequential? raw-rules)
                        (map-indexed (fn [idx r]
                                       (resolve-and-validate-rule r idx catalogs contexts))
                                     raw-rules))
-        resolved-rules (vec (keep :rule rule-results))
-        dup-ids (->> resolved-rules
+        rules (vec (keep :rule rule-results))
+        dup-ids (->> rules
                      (map :id)
                      frequencies
                      (keep (fn [[id cnt]] (when (> cnt 1) id)))
-                     vec)
-        dup-errors (if (seq dup-ids)
-                     [(str "Duplicate rule :id(s): " (pr-str dup-ids))]
-                     [])
-        all-errors (-> (vec top-errors)
-                       (into (mapcat :errors) rule-results)
-                       (into dup-errors))]
-    (when (seq all-errors)
-      (throw (ex-info (str "Invalid Solon configuration:\n- " (str/join "\n- " all-errors))
+                     vec)]
+    {:rules rules
+     :plugins (:plugins plugins-res)
+     :errors (in-file path
+                      (cond-> (vec errors)
+                        true
+                        (into (validate-catalogs (if (nil? (:catalogs config)) {} (:catalogs config))))
+
+                        true
+                        (into (:errors (resolve-and-validate-contexts (:contexts config))))
+
+                        true
+                        (into (:errors plugins-res))
+
+                        (not (sequential? raw-rules))
+                        (conj ":rules must be a vector of rule maps")
+
+                        true
+                        (into (mapcat :errors) rule-results)
+
+                        (seq dup-ids)
+                        (conj (str "Duplicate rule :id(s): " (pr-str dup-ids)))))}))
+
+(defn resolve-config
+  "Validate and resolve a Solon config map (expanding :catalogs, :contexts,
+   deterministic/graph rules, :plugins, and :policy references, and applying defaults).
+   Throws ex-info with {:type :solon/invalid-config :errors [...]} when invalid.
+
+   INCLUDES are the config files named by :include-configs, already read and passed
+   through core.config.includes/prepare. This function reads no files, so without
+   INCLUDES a config that names some is invalid."
+  ([raw-config]
+   (when (seq (include-patterns raw-config))
+     (let [error ":include-configs needs files read from disk; use the functions in tech.thomascothran.solon.api"]
+       (throw (ex-info (str "Invalid Solon configuration:\n- " error)
+                       {:type :solon/invalid-config
+                        :errors [error]}))))
+   (resolve-config raw-config []))
+  ([raw-config includes]
+   (when-not (map? raw-config)
+     (throw (ex-info "Solon config must be a map"
+                     {:type :solon/invalid-config
+                      :errors ["Top-level config must be a map"]})))
+   (let [parts (into [{:config raw-config}] includes)
+         catalogs (merge-sections parts :catalogs)
+         contexts (:contexts (resolve-and-validate-contexts (merge-sections parts :contexts)))
+         resolved-parts (mapv #(resolve-part % catalogs contexts) parts)
+         resolved-rules (into [] (mapcat :rules) resolved-parts)
+         plugins (into [] (mapcat :plugins) resolved-parts)
+         policy-res (resolve-and-validate-policy (:policy raw-config))
+         ignore (or (:ignore raw-config) default-ignore)
+         raw-prov (:provider raw-config)
+         provider (cond
+                    (nil? raw-prov) default-provider
+                    :else raw-prov)
+         cache-cfg (:cache raw-config)
+         no-rules? (every? (fn [{:keys [config]}]
+                             (let [rules (:rules config [])]
+                               (and (sequential? rules) (empty? rules))))
+                           parts)
+         top-errors (cond-> []
+                      (seq (:errors policy-res))
+                      (into (:errors policy-res))
+
+                      (or (not (sequential? ignore))
+                          (not (every? non-blank-string? ignore)))
+                      (conj ":ignore must be a sequence of non-blank pattern strings")
+
+                      (and no-rules? (empty? plugins))
+                      (conj ":rules must be a non-empty vector of rule maps (unless :plugins is non-empty)")
+
+                      (not (map? provider))
+                      (conj ":provider must be a map")
+
+                      (and (some? cache-cfg) (not (map? cache-cfg)))
+                      (conj ":cache must be a map (e.g. {:enabled true :dir \".solon-cache\"})")
+
+                      (map? cache-cfg)
+                      (into (let [unknown (remove #{:enabled :dir} (keys cache-cfg))]
+                              (cond-> []
+                                (seq unknown)
+                                (conj (str ":cache has unknown keys: " (pr-str (vec unknown))))
+
+                                (and (contains? cache-cfg :enabled)
+                                     (not (boolean? (:enabled cache-cfg))))
+                                (conj ":cache :enabled must be a boolean")
+
+                                (and (contains? cache-cfg :dir)
+                                     (not (non-blank-string? (:dir cache-cfg))))
+                                (conj ":cache :dir must be a non-blank string")))))
+         all-errors (-> top-errors
+                        (into (mapcat :errors) resolved-parts)
+                        (into (clash-errors parts "Rule" (section-ids :rules)))
+                        (into (clash-errors parts "Catalog" (section-ids :catalogs)))
+                        (into (clash-errors parts "Context" (section-ids :contexts)))
+                        (into (clash-errors parts "Plugin" (section-ids :plugins))))]
+     (when (seq all-errors)
+       (throw (ex-info (str "Invalid Solon configuration:\n- " (str/join "\n- " all-errors))
+                       {:type :solon/invalid-config
+                        :errors all-errors})))
+     (cond-> {:ignore (vec ignore)
+              :catalogs catalogs
+              :contexts contexts
+              :provider provider
+              :rules resolved-rules}
+       (some? cache-cfg)             (assoc :cache cache-cfg)
+       (seq plugins)                 (assoc :plugins plugins)
+       (some? (:policy policy-res))  (assoc :policy (:policy policy-res))))))
+
+(defn- read-edn-string
+  [edn-str]
+  (try
+    (edn/read-string edn-str)
+    (catch #?(:clj Exception :cljs :default) e
+      (throw (ex-info (str "Failed to parse solon.edn: " (ex-message e))
                       {:type :solon/invalid-config
-                       :errors all-errors})))
-    (cond-> {:ignore (vec ignore)
-             :catalogs catalogs
-             :contexts contexts
-             :provider provider
-             :rules resolved-rules}
-      (some? cache-cfg)             (assoc :cache cache-cfg)
-      (seq (:plugins plugins-res))  (assoc :plugins (:plugins plugins-res))
-      (some? (:policy policy-res))  (assoc :policy (:policy policy-res)))))
+                       :errors [(ex-message e)]})))))
 
 (defn parse-edn-string
   "Parse an EDN config string and validate/resolve it."
   [edn-str]
-  (let [raw (try
-              (edn/read-string edn-str)
-              (catch #?(:clj Exception :cljs :default) e
-                (throw (ex-info (str "Failed to parse solon.edn: " (ex-message e))
-                                {:type :solon/invalid-config
-                                 :errors [(ex-message e)]}))))]
-    (resolve-config raw)))
+  (resolve-config (read-edn-string edn-str)))
 
 (defn- content-after-root
   "Return the text following the first complete object or array in JSON string S,
@@ -1149,18 +1300,21 @@
       (throw (ex-info "Unexpected content after the root JSON value" {})))
     value))
 
+(defn- read-json-string
+  [json-str]
+  (schema/decode-json-config
+   (try
+     (read-json json-str)
+     (catch #?(:clj Exception :cljs :default) e
+       (throw (ex-info (str "Failed to parse solon.json: " (ex-message e))
+                       {:type :solon/invalid-config
+                        :errors [(ex-message e)]}))))))
+
 (defn parse-json-string
   "Parse a JSON config string (preserving exact string keys in :headers and
    :extra-body via Malli schema decoding) and validate/resolve it."
   [json-str]
-  (let [raw (try
-              (read-json json-str)
-              (catch #?(:clj Exception :cljs :default) e
-                (throw (ex-info (str "Failed to parse solon.json: " (ex-message e))
-                                {:type :solon/invalid-config
-                                 :errors [(ex-message e)]}))))
-        decoded (schema/decode-json-config raw)]
-    (resolve-config decoded)))
+  (resolve-config (read-json-string json-str)))
 
 (defn config-format-for-path
   "Infer config format (:json or :edn) from a file PATH extension, or nil if unsupported."
@@ -1172,16 +1326,22 @@
         (str/ends-with? lower ".edn")  :edn
         :else nil))))
 
-(defn parse-config-string
-  "Parse a Solon config string according to FORMAT (:json or :edn) and validate/resolve it."
+(defn read-config-string
+  "Parse a Solon config string according to FORMAT (:json or :edn) into the map
+   that resolve-config expects, without validating it."
   [content format]
   (case (keyword format)
-    :json (parse-json-string content)
-    :edn  (parse-edn-string content)
+    :json (read-json-string content)
+    :edn  (read-edn-string content)
     (throw (ex-info (str "Unsupported Solon config format: " (pr-str format)
                          " (expected :json or :edn)")
                     {:type :solon/invalid-config
                      :format format}))))
+
+(defn parse-config-string
+  "Parse a Solon config string according to FORMAT (:json or :edn) and validate/resolve it."
+  [content format]
+  (resolve-config (read-config-string content format)))
 
 (defn json-schema
   "Return the Draft 2020-12 JSON Schema map for solon.json."

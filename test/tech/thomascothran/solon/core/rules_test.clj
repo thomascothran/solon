@@ -221,6 +221,7 @@
           (let [f (first findings)]
             (is (= :fail (:severity f)))
             (is (= "src/app/domain/orders.clj" (get-in f [:target :path])))
+            (is (not (contains? (:target f) :private?)) "files have no visibility")
             (is (= {:line 2 :col 14} (get-in f [:target :location])))
             (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"] (:trace f)))
             (is (= "src/app/infra/db.clj" (get-in f [:leaf :path])))))))
@@ -258,7 +259,15 @@
         (is (= ["app.domain.orders/place-order"
                 "app.service.billing/charge"
                 "app.infra.db/insert!"]
-               (:trace (first findings))))))))
+               (:trace (first findings))))
+        (is (= [{:label "app.domain.orders/place-order" :path "src/app/domain/orders.clj"
+                 :location {:line 4 :col 22}}
+                {:label "app.service.billing/charge" :path "src/app/service/billing.clj"
+                 :location {:line 4 :col 17}}
+                {:label "app.infra.db/insert!" :path "src/app/infra/db.clj"
+                 :location {:line 4 :col 1 :end-line 4 :end-col 23}}]
+               (:trace-steps (first findings)))
+            "each step is the call to the next one, ending at the leaf's definition")))))
 
 (deftest hunk-level-diff-filtering-test
   (let [cfg (config/resolve-config

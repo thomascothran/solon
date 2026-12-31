@@ -22,7 +22,7 @@
     "  --provider <name>         Provider override: openrouter | typesafe | mock"
     "  --model <model-id>        Model override (e.g. typesafe/jev-1.14)"
     "  --mock-responses <file>   EDN map of mock answers (implies --provider mock)"
-    "  --format <fmt>            Output format: terminal | markdown | edn | json (default: terminal)"
+    "  --format <fmt>            Output format: terminal | markdown | edn | json | sarif (default: terminal)"
     "  --cache-dir <dir>         Disk evaluation cache directory (default: <root>/.solon-cache)"
     "  --no-cache                Disable disk evaluation cache"
     "  --commit <ref>            Evaluate files touched by a single Git commit"
@@ -30,6 +30,7 @@
     "  --base <ref>              Evaluate PR diff (<ref>...HEAD); combine with --working for WIP"
     "  --working                 Evaluate uncommitted working-tree changes (+ untracked files)"
     "  --staged                  Evaluate staged changes in the Git index"
+    "  --files <path>...         Evaluate only these files (absolute, or relative to --root)"
     "  --strict                  Treat :warn verdicts as exit code 1"
     "  --dry-run                 Match files/rules without calling decision models"
     "  --print-schema            Print JSON Schema for solon.json and exit"
@@ -41,7 +42,9 @@
     "  bb solon --base main --working"
     "  bb solon --commit HEAD --format markdown"
     "  bb solon --diff main..HEAD --format json"
+    "  bb solon --base main --format sarif > solon.sarif"
     "  bb solon --staged --strict"
+    "  bb solon --files src/app/core.clj src/app/db.clj"
     ""
     "Exit codes:"
     "  0  :pass (or :warn without --strict)"
@@ -90,6 +93,13 @@
 
           "--staged"
           (recur more (assoc opts :staged? true))
+
+          "--files"
+          (let [[paths remaining] (split-with #(not (str/starts-with? % "-")) more)]
+            (if (and (seq paths) (not-any? str/blank? paths))
+              (recur (seq remaining) (update opts :files (fnil into []) paths))
+              (throw (ex-info "Option --files needs one or more file paths"
+                              {:type :solon/cli-error}))))
 
           ("--commit" "--diff" "--base")
           (let [v (first more)]

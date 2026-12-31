@@ -147,6 +147,16 @@
           (filter #(matches-compiled? compiled %))
           paths)))
 
+(defn select-rule-files
+  "Return the PATHS that RULE starts from: those matching its :files, except any
+   its own config file ignores. :solon/ignore is set on rules from included configs."
+  [rule paths]
+  (let [selected (select-files (:files rule) paths)]
+    (if-let [ignore (seq (:solon/ignore rule))]
+      (let [compiled (compile-patterns ignore {:directory-prefix? true})]
+        (into [] (remove #(matches-compiled? compiled %)) selected))
+      selected)))
+
 ;; ---------------------------------------------------------------------------
 ;; Namespace and qualified var glob matching
 ;; ---------------------------------------------------------------------------

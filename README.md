@@ -281,10 +281,92 @@ Like `:graph` rules, they analyze every supported language in the repository, so
 - `required-capabilities` says what code analysis the method needs. Leave it out if the method only reads `:target` and `:content`.
 - Return plain data, the same for the same input, without line numbers: it is part of the cache key. If a method throws, that check fails with `:solon/context-error` and the model is not asked.
 
+#### Config Files in Other Directories (`:include-configs`)
+
+The top-level config can merge in other `solon.edn` / `solon.json` files, so each part of a repository keeps its own rules:
+
+```clojure
+;; solon.edn
+{:include-configs ["services/*/solon.edn" "libs/db/solon.json"]
+ :catalogs {...}
+ :rules [...]}
+
+;; services/billing/solon.edn
+{:ignore ["src/gen/**"]
+ :rules [{:id :billing-no-todo
+          :files ["src/**/*.clj"]   ;; services/billing/src/**/*.clj
+          :check {:type :forbid-patterns :forbid ["TODO"]}}]}
+```
+
+- **Finding files:** entries are paths or globs relative to `--root`. A glob searches the project on every run, and skips ignored files and the top-level config itself. Plain paths avoid the search.
+- **Paths inside an included file** are relative to its own directory: `:files`, `:ignore`, context files, `:graph` `:leaves`, the `:files` of a `:graph` `:barrier`, and the file patterns of a `:check`. They cannot use `..`, so a rule about several directories belongs in the top-level config. Namespace and symbol patterns (`:forbid-ns`, `:calls`, `:names`) are not changed. Neither are the keys of a code context (`:type`) or a plugin's `:config`.
+- **`:ignore`** in an included file limits only which files that file's rules start from. A `:graph` rule can still follow code into an ignored file.
+- **Shared definitions:** rules in any of the files can use the catalogs and contexts of all of them. Defining the same rule, catalog, context, or plugin id in two files is an error.
+- **Top level only:** `:provider`, `:cache`, `:policy`, and `:include-configs` cannot be set in an included file.
+- **Errors:** a missing or invalid file, or a glob that matches nothing, exits with `2` and names the file or glob.
+- **Git flags:** config files are always read from disk, even with `--commit` or `--staged`.
+
+#### Choosing a Model per Rule (`:model`)
+
+A rule with `:questions` can use a different model from the rest:
+
+```clojure
+{:provider {:type :openrouter :model "typesafe/jev-1.14"}
+ :rules [{:id :tenant-isolation
+          :files ["src/**/*.clj"]
+          :model "typesafe/jev-1.16"
+          :questions {...}}]}
+```
+
+The provider is shared by all rules. `:provider` on a rule is a config error.
+
 #### Deterministic & Hybrid Transitive Graph Rules (`:check`, `:graph`)
 
 - **Deterministic rules (`:check`):** Require no provider or API key and report exact `path:line:col (symbol)` violation sites. `:forbid-patterns` runs regex checks (`:forbid` with optional line-level `:allow` overrides, validated at config load) across `:file` (any file extension, zero `clj-kondo` invocation), `:fn`, `:public-fn`, or `:docstring` scopes.
 - **Hybrid transitive graph rules (`:graph`):** Evaluate each distinct reachable leaf at most once (reusing cache + budget checks), suppress raw leaf classifications on non-root files, and emit concrete shortest-path dependency traces (e.g. `Trace: app.domain.orders -> app.service.billing -> app.infra.db`) on affected roots.
+
+##### Allowing Approved Paths (`:barrier`)
+
+A `:graph` rule can allow paths that go through approved code. Here, web handlers may reach the database only if something on the way calls `require-role!`:
+
+```clojure
+{:id :web-needs-role-check
+ :files ["src/app/web/**/*.clj"]
+ :scope :public-fn
+ :graph {:edges :call
+         :barrier {:calls ["app.auth/require-role!"]}}
+ :questions {:db {:type :noul :ask "Does this function query or write a database?" :fail [:>= 0.80]}}}
+```
+
+```
+delete-user  -> db/delete!               allowed: delete-user calls require-role!
+export-users -> svc/export -> db/query   reported
+```
+
+A path is allowed if any function on it is a barrier, including the first and last. If another path to the same code avoids every barrier, Solon reports the shortest such path.
+
+| Key | A function (or file, with `:edges :require`) matches if |
+| :--- | :--- |
+| `:calls` | It calls one of these functions. `:edges :call` only |
+| `:names` | It has one of these names. `:edges :call` only |
+| `:ns` | It is in one of these namespaces or modules |
+| `:files` | It is in one of these files |
+| `:question` | The model's answer satisfies `:when` |
+
+- **Several keys** narrow each other: a barrier must match all of them.
+- **`:calls` does not check order or branches.** A function that calls the guard after the write, or in only one branch of an `if`, still counts. Use `:question` if that matters.
+- **Without a `:question`**, code reachable only through a barrier is not sent to the model at all.
+
+Use a `:question` when a pattern can't identify approved code:
+
+```clojure
+:barrier {:ns ["app.service.**"]
+          :question {:type :noul
+                     :ask "Does this function check the caller's permission before every database access?"
+                     :when [:>= 0.80]}}
+```
+
+Solon asks it only after finding a violation, and only about matching functions between the checked code and the violation. If the question fails, the function is not a barrier, and the run reports the error.
 
 ### Custom Pavlov Plugins & Policy Routers
 
@@ -322,9 +404,10 @@ bb solon --root . --provider typesafe
 # Run with deterministic mock responses (useful for local verification and tests)
 bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn
 
-# Emit Markdown (for PR comments), EDN, or JSON (for agents/tooling)
+# Emit Markdown (for PR comments), EDN or JSON (for agents/tooling), or SARIF (for GitHub code scanning)
 bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn --format markdown
 bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn --format json
+bb solon --root examples/basic --mock-responses examples/basic/mock-responses.edn --format sarif
 
 # Treat :warn verdicts as exit code 1; configure or bypass the SHA-256 disk cache
 bb solon --strict --cache-dir .solon-cache
@@ -369,7 +452,77 @@ bb solon --staged --strict
 - Only `--base <ref>` composes with `--working`; other flag combinations and invalid repositories/refs fail closed with exit code `2`.
 - **Hunk-level symbol filtering:** In Git-scoped mode, symbol scopes (`:public-fn`, `:fn`, `:docstring`) automatically filter to definitions overlapping changed diff hunks rather than re-evaluating untouched functions in the same file.
 - **Surrounding graph context:** When deterministic graph checks (`:module-encapsulation`, file-based `:forbid-requires`) or hybrid `:graph` rules are active in Git-scoped mode, Solon loads surrounding Clojure and JS/TS files (plus `tsconfig.json`/`jsconfig.json`) from the exact same Git snapshot (commit, index, or working tree) so upstream callers affected by a downstream change are still caught.
-- Active Git scope metadata is included in terminal, Markdown, EDN, and JSON reports.
+- Active Git scope metadata is included in every report format.
+
+### Checking Named Files (`--files`)
+
+`--files` checks only the files you name, as they are on disk:
+
+```bash
+bb solon --files src/app/orders.clj src/app/db.clj
+```
+
+- It takes every path up to the next flag, and can be repeated. Paths are absolute, or relative to `--root`.
+- A missing file, a directory, a path outside `--root`, no paths at all, or a Git scope flag alongside it exits with `2`.
+- Ignored files, and files no rule covers, are skipped.
+- Whole files are checked. Solon does not know which lines changed, so it can report older problems too.
+- Other source files are read only when a rule needs them (`:graph`, `:module-encapsulation`, or a context such as `:callees`). A `:graph` rule can then report a file you did not name, if that file reaches one you did.
+
+#### Coding-Agent Hooks
+
+These run Solon after each edit by a coding agent, and show the agent any violations:
+
+- **Claude Code and Codex:** [examples/hooks/solon-post-edit.bb](examples/hooks/solon-post-edit.bb)
+- **Pi:** [examples/hooks/solon-pi.ts](examples/hooks/solon-pi.ts)
+
+They need the `solon` task in your project's `bb.edn`. They check only the files the agent just edited, in whichever worktree of the session's repository those files are in, and skip files outside that repository. Warnings and Solon's own errors are not sent to the agent.
+
+For Pi, copy `solon-pi.ts` to `.pi/extensions/` in a project you have trusted, then run `/reload`. It covers Pi's `edit` and `write` tools, including calls from codemode scripts, but not files changed through `bash`.
+
+For Claude Code, copy `solon-post-edit.bb` to `.claude/hooks/` and add this to `.claude/settings.json`:
+
+```json
+{"hooks":
+ {"PostToolUse":
+  [{"matcher": "Edit|Write",
+    "hooks": [{"type": "command",
+               "command": "bb \"$CLAUDE_PROJECT_DIR/.claude/hooks/solon-post-edit.bb\""}]}]}}
+```
+
+For Codex, copy `solon-post-edit.bb` to `.codex/hooks/`, add this to `.codex/hooks.json`, then approve it with `/hooks`:
+
+```json
+{"hooks":
+ {"PostToolUse":
+  [{"matcher": "^apply_patch$",
+    "hooks": [{"type": "command",
+               "command": "bb \"$(git rev-parse --show-toplevel)/.codex/hooks/solon-post-edit.bb\""}]}]}}
+```
+
+Every edit can cost model calls for questions that are not cached yet. To limit that, change the script to pass `--config` with a smaller config.
+
+### GitHub Code Scanning (SARIF)
+
+`--format sarif` prints a SARIF 2.1.0 log that GitHub can show as code scanning alerts:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  # ... check out with fetch-depth: 0, install Babashka and clj-kondo ...
+  - run: bb solon --base origin/main --format sarif > solon.sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    if: always()
+    with:
+      sarif_file: solon.sarif
+      category: solon
+```
+
+- **Inline comments:** GitHub only shows an alert inline on a pull request when every line it covers is in the diff. A finding about a whole function covers the whole function, and a finding about a whole file points at line 1, so these often appear only in the code scanning alert list. Findings at an exact call, import, or pattern match are the ones most likely to show inline.
+- **`:graph` rules:** the path from the checked code to the violation appears as a SARIF code flow.
+- **Errors:** checks that could not run are reported as tool notifications, not alerts. Keep the exit code as the gate.
+- **Paths** are relative to the Git repository root, even when `--root` is a subdirectory.
 
 ### Library API (Babashka / Clojure)
 
@@ -389,6 +542,8 @@ Add Solon via `deps.edn` or `bb.edn` and invoke `tech.thomascothran.solon.api/ch
 ;;   :base "main"            ; combine with :working? true for branch + local WIP
 ;;   :working? true
 ;;   :staged? true
+;; Or name the files yourself:
+;;   :files ["src/app/orders.clj"]
 
 ;; Ad-hoc typed decision call with fail-closed budget & Malli validation
 (solon/evaluate!

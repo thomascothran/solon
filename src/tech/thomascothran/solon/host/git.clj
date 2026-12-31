@@ -153,8 +153,9 @@
 (defn parse-scope-opts
   "Validate and normalize git scope options {:commit :diff :base :working? :staged?}.
    Returns nil when no git scope is requested, or a normalized scope spec map.
-   Only :base composes with :working?; all other combinations throw {:type :solon/invalid-config}."
-  [{:keys [commit diff base working? staged?]}]
+   Only :base composes with :working?; all other combinations, including any git
+   scope option with :files, throw {:type :solon/invalid-config}."
+  [{:keys [commit diff base working? staged? files]}]
   (let [working? (boolean working?)
         staged? (boolean staged?)
         active (cond-> []
@@ -162,9 +163,10 @@
                  (some? diff)   (conj "--diff")
                  (some? base)   (conj "--base")
                  working?       (conj "--working")
-                 staged?        (conj "--staged"))]
+                 staged?        (conj "--staged")
+                 (some? files)  (conj "--files"))]
     (cond
-      (empty? active)
+      (contains? #{[] ["--files"]} active)
       nil
 
       (and (some? base) working? (= 2 (count active)))
@@ -173,7 +175,7 @@
        :source :working-tree}
 
       (> (count active) 1)
-      (throw (ex-info (str "Incompatible git scope options: "
+      (throw (ex-info (str "Incompatible scope options: "
                            (str/join ", " active)
                            " (only --base <ref> may be combined with --working)")
                       {:type :solon/invalid-config
@@ -228,6 +230,15 @@
                          :root (str root-path)
                          :repo-root (str repo-root)})))
       rel)))
+
+(defn repo-path-prefix
+  "Path from the repository root to ROOT, ending in /, or an empty string when ROOT is the
+   repository root or is not in a Git repository."
+  [root]
+  (try
+    (let [{:keys [exit out]} (run-git root ["rev-parse" "--show-prefix"])]
+      (if (zero? exit) (str/trim-newline out) ""))
+    (catch clojure.lang.ExceptionInfo _ "")))
 
 (defn- rev-parse-commit!
   [repo-root ref]

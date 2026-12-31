@@ -160,27 +160,25 @@
           (by-shape {:array  [:vector identifier]
                      :object [:map-of identifier (by-shape {:string identifier
                                                             :object "ContextSpec"})]}))
-        question-branches
-        [[:noul [:map (mp {:description "Binary probability (noul) question."})
-                 [:type [:= :noul]]
-                 [:ask non-blank]
-                 [:warn {:optional true} "ComparisonPred"]
-                 [:fail {:optional true} "ComparisonPred"]
-                 [:message {:optional true} non-blank]]]
-         [:score [:map (mp {:description "Ordinal rubric score question (2-10 levels)."})
-                  [:type [:= :score]]
-                  [:ask non-blank]
-                  [:levels [:vector {:min 2 :max 10} non-blank]]
-                  [:warn {:optional true} "ScorePred"]
-                  [:fail {:optional true} "ScorePred"]
-                  [:message {:optional true} non-blank]]]
-         [:choice [:map (mp {:description "Categorical choice question."})
-                   [:type [:= :choice]]
-                   [:ask non-blank]
-                   [:options options-schema]
-                   [:warn {:optional true} "ChoicePred"]
-                   [:fail {:optional true} "ChoicePred"]
-                   [:message {:optional true} non-blank]]]]
+        question-schema
+        ;; GATES are the map entries holding a question's predicates, by question type.
+        (fn [gates]
+          (into [:multi {:dispatch dispatch-type}]
+                (cond-> [[:noul (into [:map (mp {:description "Binary probability (noul) question."})
+                                       [:type [:= :noul]]
+                                       [:ask non-blank]]
+                                      (gates "ComparisonPred"))]
+                         [:score (into [:map (mp {:description "Ordinal rubric score question (2-10 levels)."})
+                                        [:type [:= :score]]
+                                        [:ask non-blank]
+                                        [:levels [:vector {:min 2 :max 10} non-blank]]]
+                                       (gates "ScorePred"))]
+                         [:choice (into [:map (mp {:description "Categorical choice question."})
+                                         [:type [:= :choice]]
+                                         [:ask non-blank]
+                                         [:options options-schema]]
+                                        (gates "ChoicePred"))]]
+                  (not strict?) (conj [::m/default [:map [:type :keyword]]]))))
         check-branches
         [[:forbid-requires [:map (mp {:description "Deterministic check forbidding matching imports/requires."})
                             [:type [:= :forbid-requires]]
@@ -283,14 +281,27 @@
      context-spec-schema
 
      "Question"
-     (into [:multi {:dispatch dispatch-type}]
-           (cond-> question-branches
-             (not strict?) (conj [::m/default [:map [:type :keyword]]])))
+     (question-schema (fn [pred]
+                        [[:warn {:optional true} pred]
+                         [:fail {:optional true} pred]
+                         [:message {:optional true} non-blank]]))
+
+     "BarrierQuestion"
+     (question-schema (fn [pred] [[:when pred]]))
 
      "Check"
      (into [:multi {:dispatch dispatch-type}]
            (cond-> check-branches
              (not strict?) (conj [::m/default [:map [:type :keyword]]])))
+
+     "Barrier"
+     [:map (mp {:description "Allow paths through matching functions or files. Every key given must match."
+                :json-schema/minProperties 1})
+      [:calls {:optional true} non-empty-non-blanks]
+      [:names {:optional true} non-empty-non-blanks]
+      [:ns {:optional true} non-empty-non-blanks]
+      [:files {:optional true} non-empty-non-blanks]
+      [:question {:optional true} "BarrierQuestion"]]
 
      "Graph"
      [:map (mp {:description "Transitive require/call-graph specification for hybrid rules."})
@@ -298,7 +309,8 @@
       [:leaves {:optional true} non-empty-non-blanks]
       [:include-self {:optional true} :boolean]
       [:max-depth {:optional true} [:int {:min 1}]]
-      [:propagate {:optional true} graph-propagate-schema]]
+      [:propagate {:optional true} graph-propagate-schema]
+      [:barrier {:optional true} "Barrier"]]
 
      "DeterministicRule"
      [:map (mp {:description "Deterministic static check rule (no decision-model calls)."})
@@ -320,6 +332,8 @@
       [:names {:optional true} non-empty-non-blanks]
       [:context {:optional true} rule-context-schema]
       [:graph {:optional true} "Graph"]
+      [:model {:optional true
+               :description "Decision model for this rule, instead of the top-level :provider :model."} non-blank]
       [:questions [:map-of (assoc identifier-keys :min 1) identifier "Question"]]
       [:verdict {:optional true} [:map (mp)
                                   [:warn {:optional true} "VerdictExpr"]
@@ -367,6 +381,8 @@
                 :description "Declarative Solon codebase policy configuration (solon.json / solon.edn)."})
       [:$schema {:optional true
                  :description "Optional JSON Schema URI for editor validation."} non-blank]
+      [:include-configs {:optional true
+                         :description "Other solon.edn / solon.json files to merge in, as paths or globs relative to the project root."} non-blanks]
       [:ignore {:optional true} non-blanks]
       [:provider {:optional true} "Provider"]
       [:cache {:optional true} "Cache"]

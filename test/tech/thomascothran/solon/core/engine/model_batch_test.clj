@@ -136,6 +136,37 @@
     (is (= {:all-fns 2 :public-fns 1}
            (frequencies (map :rule-id (get-in res [:policy-result :evaluated-units])))))))
 
+(deftest call-graph-rules-label-functions-by-visibility-test
+  (let [definition (fn [sym private? line]
+                     {:path "src/a.clj" :ns "a" :symbol sym :kind :defn
+                      :private? private? :callable? true :arglists ["[x]"]
+                      :source (str "(defn " sym " [x] x)")
+                      :location {:line line :col 1 :end-line line :end-col 20}})
+        events (atom [])
+        res (run (resolve-rules (noul-rule :pure "IO?" :scope :fn :graph {:edges :call})
+                                (noul-rule :docs "Docs?" :scope :public-fn))
+              {:extract-fn (constantly
+                            {:files files
+                             :clojure {:namespaces [] :requires [] :errors []
+                                       :var-usages [{:path "src/a.clj" :from-ns "a" :from-var "open"
+                                                     :to-ns "a" :to-var "hidden"
+                                                     :location {:line 2 :col 5}}]
+                                       :definitions [(definition "a/open" false 2)
+                                                     (definition "a/hidden" true 3)]}})
+               :ai-handler (recording-handler events (answer-by-ask {"IO?" 0.9 "Docs?" 0.2}))})]
+    (testing "the model is told each function's visibility, so ordinary rules can share the call"
+      (is (= {["a/open" :public-fn] #{"IO?" "Docs?"}
+              ["a/hidden" :fn] #{"IO?"}}
+             (into {} (map (fn [{:keys [input]}]
+                             [((juxt :symbol :scope) (get-in input [:state :target]))
+                              (set (map :instructions (vals (:questions input))))]))
+                   @events)))
+      (is (= 2 (count @events))))
+    (testing "findings report the rule's own scope and each function's visibility"
+      (is (= #{["a/open" :fn false] ["a/hidden" :fn true]}
+             (set (map (comp (juxt :symbol :scope :private?) :target)
+                       (get-in res [:policy-result :findings]))))))))
+
 (deftest graph-rules-share-calls-for-the-same-leaf-test
   (let [events (atom [])
         res (run (resolve-rules (noul-rule :no-http "HTTP?" :graph {:edges :require})

@@ -229,3 +229,105 @@
              (get-in edn-data [:findings 1 :trace])))
       (is (= ["app.domain.orders" "app.service.billing" "app.infra.db"]
              (get-in json-data [:findings 1 :trace]))))))
+
+(defn- sarif
+  [policy-result opts]
+  (json/read-str (report/format-sarif policy-result opts)))
+
+(def sarif-config
+  {:rules [{:id :pure-domain-rules
+            :questions {:impl-language {:type :noul :ask "Implementation language?" :fail [:>= 0.8]}}}
+           {:id :no-todo
+            :message "Remove TODOs."
+            :severity :warn
+            :check {:type :forbid-patterns :forbid ["TODO"]}}]})
+
+(defn- pattern-finding
+  [line]
+  {:rule-id :no-todo
+   :check-type :forbid-patterns
+   :severity :warn
+   :target {:path "src/app/[id] page.clj" :scope :fn :symbol "app/f"
+            :location {:line line :col 3 :end-line line :end-col 7}}
+   :evidence {:pattern "TODO"}
+   :message "Remove TODOs."})
+
+(deftest format-sarif-test
+  (testing "a run without findings still describes the configured rules"
+    (let [log (sarif (policy/route {:findings [] :errors [] :evaluated-units [{}]}) {:config sarif-config})
+          run (get-in log [:runs 0])]
+      (is (= "2.1.0" (:version log)))
+      (is (= [] (:results run)))
+      (is (true? (get-in run [:invocations 0 :executionSuccessful])))
+      (is (= [["pure-domain-rules" "Implementation language?" "error"]
+              ["no-todo" "Remove TODOs." "warning"]]
+             (mapv (juxt :id (comp :text :shortDescription) (comp :level :defaultConfiguration))
+                   (get-in run [:tool :driver :rules]))))))
+
+  (testing "semantic findings are results and errors are notifications"
+    (let [run (get-in (sarif sample-fail-policy {:config sarif-config}) [:runs 0])
+          [fail warn] (:results run)
+          invocation (get-in run [:invocations 0])]
+      (is (= ["pure-domain-rules" 0 "error" "No SQL in rules."]
+             ((juxt :ruleId :ruleIndex :level (comp :text :message)) fail)))
+      (is (= {:startLine 1} (get-in fail [:locations 0 :physicalLocation :region]))
+          "whole-file findings point at line 1")
+      (is (= ["ledger-slice-placement" 2 "warning"] ((juxt :ruleId :ruleIndex :level) warn)))
+      (is (= "ledger-slice-placement" (get-in run [:tool :driver :rules 2 :id]))
+          "a rule missing from the config, such as a plugin's, is added")
+      (is (false? (:executionSuccessful invocation)))
+      (is (= 1 (:exitCode invocation)))
+      (is (= [["solon/context-budget-exceeded" "Exceeds budget" "src/rules/huge.clj"]]
+             (mapv (juxt (comp :id :descriptor)
+                         (comp :text :message)
+                         #(get-in % [:locations 0 :physicalLocation :artifactLocation :uri]))
+                   (:toolExecutionNotifications invocation))))))
+
+  (testing "parse errors keep their exact location"
+    (let [log (sarif (policy/route {:findings []
+                                    :errors [{:type :solon/parse-error
+                                              :target {:path "src/broken.clj" :location {:line 3 :col 1}}
+                                              :message "Unexpected EOF"}]})
+                     {})]
+      (is (= {:startLine 3 :startColumn 1}
+             (get-in log [:runs 0 :invocations 0 :toolExecutionNotifications 0
+                          :locations 0 :physicalLocation :region])))))
+
+  (testing "deterministic findings have exact regions, URI-encoded paths, and symbols"
+    (let [location (get-in (sarif (policy/route {:findings [(pattern-finding 4)] :errors []})
+                                  {:config sarif-config :path-prefix "services/billing/"})
+                           [:runs 0 :results 0 :locations 0])]
+      (is (= {:artifactLocation {:uri "services/billing/src/app/%5Bid%5D%20page.clj"
+                                 :uriBaseId "%SRCROOT%"}
+              :region {:startLine 4 :startColumn 3 :endLine 4 :endColumn 7}}
+             (:physicalLocation location)))
+      (is (= [{:fullyQualifiedName "app/f"}] (:logicalLocations location)))))
+
+  (testing "fingerprints survive moved lines and differ between findings"
+    (let [prints (fn [findings]
+                   (mapv #(get-in % [:partialFingerprints :primaryLocationLineHash])
+                         (get-in (sarif (policy/route {:findings findings :errors []}) {}) [:runs 0 :results])))
+          question (fn [q] {:rule-id :r :question-id q :severity :fail :message "m"
+                            :target {:path "src/a.clj" :scope :file}})]
+      (is (= (prints [(pattern-finding 4) (pattern-finding 9)])
+             (prints [(pattern-finding 12) (pattern-finding 30)])))
+      (is (apply distinct? (prints [(pattern-finding 4) (pattern-finding 9)])))
+      (is (apply distinct? (prints [(question :a) (question :b)]))
+          "two questions about one file")))
+
+  (testing "graph traces become code flows"
+    (let [log (sarif (policy/route
+                      {:findings [{:rule-id :no-db :graph-rule? true :severity :fail :message "No DB."
+                                   :target {:path "src/a.clj" :scope :fn :symbol "a/f" :location {:line 3 :col 5}}
+                                   :trace ["a/f" "db/save!"]
+                                   :trace-steps [{:label "a/f" :path "src/a.clj" :location {:line 3 :col 5}}
+                                                 {:label "db/save!" :path "src/db.clj" :location {:line 9 :col 1}}]
+                                   :leaf {:path "src/db.clj" :node-id "db/save!" :severity :fail}}]
+                       :errors []})
+                     {})]
+      (is (= [["a/f" "src/a.clj" 3] ["db/save!" "src/db.clj" 9]]
+             (mapv (fn [{:keys [location]}]
+                     [(get-in location [:message :text])
+                      (get-in location [:physicalLocation :artifactLocation :uri])
+                      (get-in location [:physicalLocation :region :startLine])])
+                   (get-in log [:runs 0 :results 0 :codeFlows 0 :threadFlows 0 :locations])))))))

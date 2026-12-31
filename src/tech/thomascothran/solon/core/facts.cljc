@@ -215,7 +215,7 @@
   (filter (if (= :forbid-closed-over-locals (get-in rule [:check :type]))
             clojure-file?
             lang/supported-code-file?)
-          (selector/select-files (:files rule) paths)))
+          (selector/select-rule-files rule paths)))
 
 (defn target-paths-for-lang
   "Return the sorted vector of normalized file paths for LANG-ID to analyze.
@@ -535,6 +535,18 @@
       (boolean
        (some #(selector/symbol-matches-name-pattern? sym %) name-patterns)))))
 
+(defn symbols-calling
+  "Return the set of function symbols in CODE that directly use a var matching
+   CALL-PATTERNS. A symbol with several definitions (overloads, or reader-conditional
+   branches) is included only when every one of them does."
+  [code call-patterns]
+  (let [usages-by-def (index-var-usages-by-def (:var-usages code))]
+    (into #{}
+          (keep (fn [[sym defs]]
+                  (when (every? #(definition-matches-calls? % call-patterns usages-by-def) defs)
+                    sym)))
+          (group-by :symbol (filter #(and (:callable? %) (:symbol %)) (:definitions code))))))
+
 (defn context-input
   "What FACTS offers context methods, as the :facts of their input. The call index
    is shared by every target and only computed if a context reads it."
@@ -595,7 +607,7 @@
         call-patterns (:calls rule)
         name-patterns (:names rule)
         fn-filtered? (or (seq call-patterns) (seq name-patterns))
-        matched-paths (selector/select-files (:files rule) all-paths)
+        matched-paths (selector/select-rule-files rule all-paths)
         rule-context (when (and (some? resolved-contexts) (seq matched-paths))
                        (config/resolve-rule-context rule resolved-contexts))
         with-context (if (some? rule-context)

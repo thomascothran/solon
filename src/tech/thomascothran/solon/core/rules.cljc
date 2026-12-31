@@ -518,7 +518,7 @@
                                              (when (contains? affected-set path) ns))
                                            (:namespaces cf)))
                     matched-all-set (set (filter facts/supported-code-file?
-                                                 (selector/select-files (:files rule) full-paths)))]
+                                                 (selector/select-rule-files rule full-paths)))]
                 (->> (:requires cf)
                      (keep (fn [{:keys [path to]}]
                              (when (and (contains? affected-ns to)
@@ -636,9 +636,52 @@
   (cond-> {:path (:path node)
            :scope scope}
     (:symbol node)   (assoc :symbol (:symbol node))
+    ;; Only call-graph nodes are functions; :require nodes are whole files.
+    (contains? node :private?) (assoc :private? (boolean (:private? node)))
     (:kind node)     (assoc :kind (:kind node))
     (:arglists node) (assoc :arglists (:arglists node))
     (:location node) (assoc :location (:location node))))
+
+(defn- barrier-node-ids
+  "The NODES matching every pattern of BARRIER. Its :question, if any, is not
+   considered, so these are then only candidates."
+  [{:keys [calls names ns files]} nodes code]
+  (let [calling (when calls (facts/symbols-calling code calls))
+        node-ns (fn [node]
+                  (or (:ns node)
+                      (:module (selector/split-qualified-symbol (:symbol node)))))
+        matches? (fn [[_ node]]
+                   (and (or (nil? calls) (contains? calling (:symbol node)))
+                        (or (nil? names)
+                            (some #(selector/symbol-matches-name-pattern? (:symbol node) %) names))
+                        (or (nil? ns)
+                            (some #(selector/ns-matches-pattern? (node-ns node) %) ns))
+                        (or (nil? files)
+                            (matches-any-file-patterns? files (:path node)))))]
+    (into #{} (comp (filter matches?) (map key)) nodes)))
+
+(defn- without-edges-through
+  "Remove every edge of ADJ into or out of BLOCKED nodes."
+  [adj blocked]
+  (if (empty? blocked)
+    adj
+    (into {}
+          (keep (fn [[from edges]]
+                  (when-not (contains? blocked from)
+                    [from (into [] (remove #(contains? blocked (:to %))) edges)])))
+          adj)))
+
+(defn- node-unit
+  "A unit asking RULE's questions about NODE. Its findings are only an input to
+   propagation, so they are not reported."
+  [rule unit-id node documents context-facts]
+  (facts/attach-context {:unit-id unit-id
+                         :rule rule
+                         :target (node->target node (:scope rule))
+                         :content (or (:content node) "")
+                         :suppress-findings? true}
+                        documents
+                        context-facts))
 
 (defn plan-graph-rule
   "Plan a hybrid transitive :graph rule against normalized FACTS
@@ -648,7 +691,11 @@
    - :rule, :graph, :roots (in-scope protected root node-ids)
    - :leaf-units (declarative units for leaf classification with :suppress-findings? true)
    - :error-units (fail-closed parse-error units for broken files)
-   - :summary-unit-id ([rule-id :graph-propagation])"
+   - :summary-unit-id ([rule-id :graph-propagation])
+   - :barrier-check (what barrier-units needs), when the :barrier has a :question
+
+   A :barrier without a :question is applied here: its nodes are cut out of the
+   graph, so nothing reachable only through them is classified."
   [rule {:keys [files all-files contexts changed-lines] :as facts}]
   (let [cf (facts/code-facts facts)
         rule-id (:id rule)
@@ -662,7 +709,10 @@
                 (graph/build-call-graph cf)
                 (build-require-graph cf source-files))
         nodes (:nodes graph)
-        adj (:adj graph)
+        barrier (:barrier graph-spec)
+        barrier-ids (if barrier (barrier-node-ids barrier nodes cf) #{})
+        blocked (if (:question barrier) #{} barrier-ids)
+        adj (without-edges-through (:adj graph) blocked)
         all-paths (->> source-files (map (comp selector/normalize-path :path)) distinct sort vec)
         affected-paths (->> files (map (comp selector/normalize-path :path)) distinct sort vec)
         git-scoped? (or (some? changed-lines)
@@ -670,7 +720,7 @@
         changed-by-path (when (map? changed-lines)
                           (into {} (map (fn [[p v]] [(selector/normalize-path p) v])) changed-lines))
         matched-root-paths (set (filter facts/supported-code-file?
-                                        (selector/select-files (:files rule) all-paths)))
+                                        (selector/select-rule-files rule all-paths)))
         all-root-ids
         (if (= edges-kind :call)
           (->> (vals nodes)
@@ -695,10 +745,11 @@
                              nid))
                          nodes))
               (set (filter #(contains? nodes %) affected-paths)))))
+        open-root-ids (into [] (remove blocked) all-root-ids)
         in-scope-roots
         (if-not git-scoped?
-          all-root-ids
-          (->> all-root-ids
+          open-root-ids
+          (->> open-root-ids
                (filter (fn [root-id]
                          (or (contains? changed-node-ids root-id)
                              (let [reach (graph/bfs-reachable adj [root-id] max-depth)]
@@ -731,16 +782,9 @@
         leaf-rule (assoc rule :scope leaf-scope)
         leaf-units
         (vec
-         (for [nid leaf-node-ids
-               :let [node (get nodes nid)]]
-           (facts/attach-context {:unit-id [rule-id :leaf nid]
-                                  :rule leaf-rule
-                                  :target (node->target node leaf-scope)
-                                  :content (or (:content node) "")
-                                  :suppress-findings? true
-                                  :leaf-node-id nid}
-                                 rule-context
-                                 context-facts)))
+         (for [nid leaf-node-ids]
+           (assoc (node-unit leaf-rule [rule-id :leaf nid] (get nodes nid) rule-context context-facts)
+                  :leaf-node-id nid)))
         ;; Fail closed on parse errors in matched roots or affected source files
         errors-by-path (into {} (map (fn [e] [(:path e) e])) (:errors cf))
         error-paths (sort (distinct (filter #(contains? errors-by-path %)
@@ -755,12 +799,35 @@
             :rule rule
             :target target
             :extraction-error (assoc err :rule-id rule-id :target target)}))]
-    {:rule rule
-     :graph graph
-     :roots in-scope-roots
-     :leaf-units leaf-units
-     :error-units error-units
-     :summary-unit-id [rule-id :graph-propagation]}))
+    (cond-> {:rule rule
+             :graph (assoc graph :adj adj)
+             :roots in-scope-roots
+             :leaf-units leaf-units
+             :error-units error-units
+             :summary-unit-id [rule-id :graph-propagation]}
+      (:question barrier)
+      (assoc :barrier-check {:candidates barrier-ids
+                             :rule (assoc (select-keys rule [:id :model :context])
+                                          :scope leaf-scope
+                                          :questions {:barrier (-> (:question barrier)
+                                                                   (assoc :fail (:when (:question barrier)))
+                                                                   (dissoc :when))})
+                             :documents rule-context
+                             :context-facts context-facts}))))
+
+(defn- trace-steps
+  "Locate each node on PATH: where it calls or requires the next node, and for the
+   last node its own definition."
+  [nodes adj path]
+  (mapv (fn [node-id next-id]
+          (let [node (get nodes node-id)
+                edge (first (filter #(= next-id (:to %)) (get adj node-id)))
+                location (or (:location edge) (:location node))]
+            (cond-> {:label (node-label nodes node-id)
+                     :path (:path node)}
+              location (assoc :location location))))
+        path
+        (concat (rest path) [nil])))
 
 (defn- worst-severity
   [findings propagate-mode]
@@ -770,64 +837,109 @@
       (and (= :all propagate-mode) (contains? sevs :warn)) :warn
       :else nil)))
 
+(defn- tainted-leaves
+  "The LEAF-RESULTS that violate RULE, as {node-id {:severity :findings :answers}}."
+  [rule leaf-results]
+  (let [propagate-mode (or (get-in rule [:graph :propagate]) :all)]
+    (reduce-kv
+     (fn [acc nid {:keys [findings answers]}]
+       (if-let [sev (worst-severity findings propagate-mode)]
+         (assoc acc nid {:severity sev
+                         :findings findings
+                         :answers answers})
+         acc))
+     {}
+     leaf-results)))
+
+(defn- reverse-adj
+  [adj]
+  (reduce (fn [acc [from to]] (update acc to (fnil conj []) {:to from}))
+          {}
+          (sort (distinct (for [[from edges] adj, {:keys [to]} edges] [from to])))))
+
+(defn barrier-units
+  "The units asking PLAN's :barrier :question, given its LEAF-RESULTS. Asks only
+   about nodes on a path from a root to a violating leaf, both ends included."
+  [{:keys [rule graph roots barrier-check]} leaf-results]
+  (let [leaf-ids (keys (tainted-leaves rule leaf-results))]
+    (if (or (nil? barrier-check) (empty? leaf-ids))
+      []
+      (let [{:keys [candidates documents context-facts]} barrier-check
+            {:keys [nodes adj]} graph
+            max-depth (get-in rule [:graph :max-depth])
+            from-roots (graph/bfs-reachable adj roots max-depth)
+            to-leaves (graph/bfs-reachable (reverse-adj adj) leaf-ids max-depth)
+            on-path? (fn [nid]
+                       (let [before (get-in from-roots [nid :depth])
+                             after (get-in to-leaves [nid :depth])]
+                         (and before after
+                              (or (nil? max-depth) (<= (+ before after) max-depth)))))]
+        (into []
+              (comp (filter on-path?)
+                    (map (fn [nid]
+                           (assoc (node-unit (:rule barrier-check) [(:id rule) :barrier nid]
+                                             (get nodes nid) documents context-facts)
+                                  :barrier-node-id nid))))
+              (sort candidates))))))
+
+(defn barrier-ids
+  "The nodes whose BARRIER-RESULTS, {node-id {:findings [...]}}, make them barriers.
+   A node whose question was skipped or failed has no result, so it is not one."
+  [barrier-results]
+  (into #{} (keep (fn [[nid {:keys [findings]}]] (when (seq findings) nid))) barrier-results))
+
 (defn propagate-graph-rule
   "Deterministically propagate tainted leaf classifications through the planned
-   dependency graph back to in-scope protected roots.
+   dependency graph back to in-scope protected roots, along the shortest path that
+   avoids every node in BLOCKED.
    LEAF-RESULTS is {leaf-node-id -> {:findings [...] :answers {...}}}."
-  [{:keys [rule graph roots]} leaf-results]
-  (let [rule-id (:id rule)
-        graph-spec (:graph rule)
-        include-self? (if (contains? graph-spec :include-self) (:include-self graph-spec) true)
-        max-depth (:max-depth graph-spec)
-        propagate-mode (or (:propagate graph-spec) :all)
-        nodes (:nodes graph)
-        adj (:adj graph)
-        tainted (reduce-kv
-                 (fn [acc nid {:keys [findings answers]}]
-                   (if-let [sev (worst-severity findings propagate-mode)]
-                     (assoc acc nid {:severity sev
-                                     :findings findings
-                                     :answers answers})
-                     acc))
-                 {}
-                 leaf-results)
-        findings
-        (mapcat
-         (fn [root-id]
-           (let [root-node (get nodes root-id)
-                 reach (graph/bfs-reachable adj [root-id] max-depth)]
-             (->> reach
-                  (keep (fn [[target-nid {:keys [depth path first-edge]}]]
-                          (when-let [taint (get tainted target-nid)]
-                            (when (or include-self? (pos? depth))
-                              (let [trace (mapv #(node-label nodes %) path)
-                                    leaf-node (get nodes target-nid)
-                                    base-target (node->target root-node (:scope rule))
-                                    eff-loc (or (when (pos? depth) (:location first-edge))
-                                                (:location root-node))
-                                    target (cond-> base-target
-                                             eff-loc (assoc :location eff-loc))
-                                    leaf-finding (first (sort-by #(if (= :fail (:severity %)) 0 1)
-                                                                 (:findings taint)))
-                                    sev (:severity taint)]
-                                {:rule-id rule-id
-                                 :question-id nil
-                                 :graph-rule? true
-                                 :target target
-                                 :severity sev
-                                 :trace trace
-                                 :predicate (or (:predicate leaf-finding) graph-spec)
-                                 :answers (:answers taint)
-                                 :leaf (cond-> {:path (:path leaf-node)
-                                                :node-id target-nid
-                                                :severity sev}
-                                         (:symbol leaf-node) (assoc :symbol (:symbol leaf-node)))
-                                 :message (or (:message rule)
-                                              (str "Transitive dependency violation ("
-                                                   (str/join " -> " trace) ")."))})))))
-                  (sort-by (fn [f]
-                             [(if (= :fail (:severity f)) 0 1)
-                              (count (:trace f))
-                              (:trace f)])))))
-         roots)]
-    (vec findings)))
+  ([plan leaf-results] (propagate-graph-rule plan leaf-results #{}))
+  ([{:keys [rule graph roots]} leaf-results blocked]
+   (let [rule-id (:id rule)
+         graph-spec (:graph rule)
+         include-self? (if (contains? graph-spec :include-self) (:include-self graph-spec) true)
+         max-depth (:max-depth graph-spec)
+         nodes (:nodes graph)
+         adj (without-edges-through (:adj graph) blocked)
+         tainted (tainted-leaves rule leaf-results)
+         findings
+         (mapcat
+          (fn [root-id]
+            (let [root-node (get nodes root-id)
+                  reach (graph/bfs-reachable adj [root-id] max-depth)]
+              (->> reach
+                   (keep (fn [[target-nid {:keys [depth path first-edge]}]]
+                           (when-let [taint (get tainted target-nid)]
+                             (when (or include-self? (pos? depth))
+                               (let [trace (mapv #(node-label nodes %) path)
+                                     leaf-node (get nodes target-nid)
+                                     base-target (node->target root-node (:scope rule))
+                                     eff-loc (or (when (pos? depth) (:location first-edge))
+                                                 (:location root-node))
+                                     target (cond-> base-target
+                                              eff-loc (assoc :location eff-loc))
+                                     leaf-finding (first (sort-by #(if (= :fail (:severity %)) 0 1)
+                                                                  (:findings taint)))
+                                     sev (:severity taint)]
+                                 {:rule-id rule-id
+                                  :question-id nil
+                                  :graph-rule? true
+                                  :target target
+                                  :severity sev
+                                  :trace trace
+                                  :trace-steps (trace-steps nodes adj path)
+                                  :predicate (or (:predicate leaf-finding) graph-spec)
+                                  :answers (:answers taint)
+                                  :leaf (cond-> {:path (:path leaf-node)
+                                                 :node-id target-nid
+                                                 :severity sev}
+                                          (:symbol leaf-node) (assoc :symbol (:symbol leaf-node)))
+                                  :message (or (:message rule)
+                                               (str "Transitive dependency violation ("
+                                                    (str/join " -> " trace) ")."))})))))
+                   (sort-by (fn [f]
+                              [(if (= :fail (:severity f)) 0 1)
+                               (count (:trace f))
+                               (:trace f)])))))
+          (remove blocked roots))]
+     (vec findings))))

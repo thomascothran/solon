@@ -14,6 +14,9 @@
 (defn- record-unit-outcome
   [state event]
   (case (:type event)
+    :solon/units-added
+    (update state :expected-ids into (:unit-ids event))
+
     :solon/unit-evaluated
     (let [uid (:unit-id event)]
       (if-not (contains? (:expected-ids state) uid)
@@ -89,7 +92,8 @@
     state))
 
 (def ^:private collector-wait-events
-  #{:solon/unit-evaluated
+  #{:solon/units-added
+    :solon/unit-evaluated
     :solon/unit-skipped
     :solon/unit-failed
     :solon/finding
@@ -111,7 +115,8 @@
 
 (defn make-unit-collector-bthread
   "Wait until every expected evaluation unit AND every awaited plugin settles,
-   then emit :solon/units-settled."
+   then emit :solon/units-settled. :solon/units-added adds units to wait for; it must
+   come from a bthread whose own unit has not settled yet."
   ([expected-ids]
    (make-unit-collector-bthread expected-ids #{}))
   ([expected-ids expected-plugin-ids]

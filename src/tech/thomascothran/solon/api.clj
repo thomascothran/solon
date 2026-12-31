@@ -5,7 +5,7 @@
    - load-config        Load and resolve a solon.json or solon.edn config file
    - resolve-config     Validate and resolve an in-memory config map
    - config-json-schema Return the JSON Schema map (or string via config/json-schema-string) for solon.json
-   - format-report      Render a policy-result as :terminal, :markdown, :edn, or :json
+   - format-report      Render a policy-result as :terminal, :markdown, :edn, :json, or :sarif
    - evaluate!          Run a single ad-hoc typed decision evaluation with fail-closed budget & schema validation
    - check!             Run Solon against a project root and return structured results"
   (:require [babashka.fs :as fs]
@@ -16,11 +16,13 @@
             [tech.thomascothran.solon.cache.fs :as cache-fs]
             [tech.thomascothran.solon.context :as context]
             [tech.thomascothran.solon.core.config :as config]
+            [tech.thomascothran.solon.core.config.includes :as includes]
             [tech.thomascothran.solon.core.decisions :as decisions]
             [tech.thomascothran.solon.core.engine :as engine]
             [tech.thomascothran.solon.core.facts :as facts]
             [tech.thomascothran.solon.core.report :as report]
             [tech.thomascothran.solon.core.rules :as rules]
+            [tech.thomascothran.solon.core.selector :as selector]
             [tech.thomascothran.solon.extractor.registry :as extractor-registry]
             [tech.thomascothran.solon.host.credentials :as creds]
             [tech.thomascothran.solon.host.fs :as host-fs]
@@ -30,11 +32,6 @@
 (def default-openrouter-model "typesafe/jev-1.14")
 (def default-typesafe-model "jev-1.16.0")
 (def default-timeout-ms 30000)
-
-(defn resolve-config
-  "Validate and resolve an in-memory Solon config map."
-  [raw-config]
-  (config/resolve-config raw-config))
 
 (defn config-json-schema
   "Return the Draft 2020-12 JSON Schema map for solon.json."
@@ -75,13 +72,85 @@
                   {:type :solon/invalid-config
                    :config value})))
 
+(defn- include-paths
+  "Expand PATTERNS, the :include-configs of the config at TOP-PATH (nil for a config
+   map), to repo-relative paths. Each file is listed once. A glob skips ignored files
+   and the top-level config, and must match at least one other file."
+  [root ignore patterns top-path]
+  (let [canonical #(str (fs/canonicalize %))
+        top (some-> top-path canonical)
+        paths-delay (delay
+                      (->> (host-fs/discover-files
+                            {:root root
+                             ;; resolve-config reports a malformed :ignore.
+                             :ignore (when (sequential? ignore) (filter string? ignore))})
+                           (remove #(= top (canonical (fs/path root %))))))
+        expand (fn [pattern]
+                 (if-not (re-find #"[*?]" pattern)
+                   [pattern]
+                   (or (seq (selector/select-files [pattern] @paths-delay))
+                       (throw (ex-info (str ":include-configs " (pr-str pattern)
+                                            " matched no config files")
+                                       {:type :solon/invalid-config
+                                        :pattern pattern
+                                        :root (str root)})))))]
+    (->> (mapcat expand patterns)
+         (reduce (fn [[seen paths] path]
+                   (let [id (canonical (fs/path root path))]
+                     (if (contains? seen id)
+                       [seen paths]
+                       [(conj seen id) (conj paths path)])))
+                 [#{} []])
+         second)))
+
+(defn- load-include
+  "Read the included config at repo-relative PATH and prepare it for merging.
+   Every failure is a config error that names PATH."
+  [root path]
+  (let [content (host-fs/read-safe-file root path {:error-type :solon/invalid-config
+                                                   :label "Included config"})
+        fmt (or (config/config-format-for-path path)
+                (throw (ex-info (str "Unsupported config file extension for included config "
+                                     path " (expected .json or .edn)")
+                                {:type :solon/invalid-config
+                                 :config-path path})))
+        raw (try
+              (config/read-config-string content fmt)
+              (catch clojure.lang.ExceptionInfo e
+                (throw (ex-info (str path ": " (ex-message e))
+                                (assoc (ex-data e) :config-path path)
+                                e))))]
+    (includes/prepare path raw)))
+
+(defn- resolve-with-includes
+  "Resolve RAW-CONFIG after reading the files its :include-configs names under ROOT.
+   TOP-PATH is the file RAW-CONFIG came from, or nil."
+  [raw-config root top-path]
+  (let [patterns (config/include-patterns raw-config)]
+    (if (empty? patterns)
+      (config/resolve-config raw-config)
+      (config/resolve-config
+       raw-config
+       (mapv #(load-include root %)
+             (include-paths root (:ignore raw-config) patterns top-path))))))
+
+(defn resolve-config
+  "Validate and resolve an in-memory Solon config map. Files named by its
+   :include-configs are found relative to :root (default \".\"), and merged in."
+  ([raw-config] (resolve-config raw-config {}))
+  ([raw-config {:keys [root]}]
+   (resolve-with-includes raw-config (or root ".") nil)))
+
 (defn load-config
   "Load, validate, and resolve solon.json or solon.edn from PATH or {:root :config}.
+   Files named by its :include-configs are found relative to :root (default \".\"),
+   and merged in.
    When an explicit path is given, dispatches by extension (.json or .edn).
    When omitted, discovers <root>/solon.json or <root>/solon.edn and fails closed
    if both exist."
   [path-or-opts]
-  (let [explicit-path (cond
+  (let [root (or (when (map? path-or-opts) (:root path-or-opts)) ".")
+        explicit-path (cond
                         (string? path-or-opts) path-or-opts
                         (map? path-or-opts)    (:config path-or-opts)
                         (nil? path-or-opts)    nil
@@ -97,14 +166,16 @@
                                           {:type :solon/invalid-config
                                            :config-path explicit-path})))
                         explicit-path)
-                      (discover-config-path (or (when (map? path-or-opts) (:root path-or-opts)) ".")))
+                      (discover-config-path root))
         fmt (config/config-format-for-path config-path)]
     (when-not fmt
       (throw (ex-info (str "Unsupported config file extension for " config-path
                            " (expected .json or .edn)")
                       {:type :solon/invalid-config
                        :config-path config-path})))
-    (config/parse-config-string (slurp config-path) fmt)))
+    (resolve-with-includes (config/read-config-string (slurp config-path) fmt)
+                           root
+                           config-path)))
 
 (defn format-report
   "Format POLICY-RESULT using FMT (:terminal, :markdown, :edn, :json)."
@@ -408,7 +479,7 @@
   "Execute Solon against a target codebase and return:
    {:verdict :pass|:warn|:fail
     :exit-code 0|1
-    :format :terminal|:markdown|:edn|:json
+    :format :terminal|:markdown|:edn|:json|:sarif
     :report <formatted-string>
     :policy-result {...}
     :config <resolved-config>}.
@@ -420,7 +491,7 @@
    - :model          model ID override string
    - :api-key        explicit API key override
    - :mock-responses map, fn, or EDN file path (implies :mock when :provider omitted)
-   - :format         :terminal (default) | :markdown | :edn | :json
+   - :format         :terminal (default) | :markdown | :edn | :json | :sarif
    - :strict?        treat :warn as exit code 1 (default false)
    - :dry-run?       match rules/files without touching cache or models (default false)
    - :commit         evaluate non-deleted files touched by a single Git commit ref
@@ -428,6 +499,8 @@
    - :base           evaluate PR diff (<ref>...HEAD); combine with :working? true for branch + WIP
    - :working?       evaluate uncommitted working-tree changes (+ untracked non-ignored files)
    - :staged?        evaluate staged changes in the Git index
+   - :files          evaluate only these files: path strings, absolute or relative to :root.
+                     Not combinable with the Git options above or :extract-fn
    - :cache?         enable/disable disk cache (default true for live runs; false for mock/stub unless :cache-dir set)
    - :cache-dir      disk cache directory (default <root>/.solon-cache)
    - :cache-bthread  custom Pavlov cache bthread (overrides disk cache)
@@ -447,7 +520,7 @@
    - :extractors     optional map of {lang-id extractor-fn} merged over default extractors
    - :kill-after     timeout ms (default 120000)"
   ([] (check! {}))
-  ([{:keys [root config format dry-run? strict? extract-fn ai-config ai-handler
+  ([{:keys [root config format dry-run? strict? files extract-fn ai-config ai-handler
             budget-fn kill-after kondo-runner kondo-bin ts-runner node-bin ts-module-path
             java-runner java-bin extractor-opts extractors plugins policy-fn policy-config]
      :or {root "."
@@ -457,18 +530,27 @@
           kill-after 120000}
      :as opts}]
    (let [fmt (keyword format)
-         format-fn (report/formatter-for fmt)
+         formatter (report/formatter-for fmt)
+         format-fn (if (= :sarif fmt)
+                     ;; SARIF readers resolve paths from the repository root.
+                     (fn [policy-result report-opts]
+                       (formatter policy-result
+                                  (assoc report-opts :path-prefix (host-git/repo-path-prefix root))))
+                     formatter)
          git-scope-spec (host-git/parse-scope-opts opts)]
      (when (and git-scope-spec extract-fn)
        (throw (ex-info "Cannot combine Git scope options with a custom :extract-fn"
+                       {:type :solon/invalid-config})))
+     (when (and (some? files) extract-fn)
+       (throw (ex-info "Cannot combine :files with a custom :extract-fn"
                        {:type :solon/invalid-config})))
      (when (and (nil? extract-fn) (not (fs/directory? root)))
        (throw (ex-info (str "Target root directory does not exist: " root)
                        {:type :solon/invalid-config
                         :root root})))
      (let [resolved (cond
-                      (map? config) (config/resolve-config config)
-                      (string? config) (load-config config)
+                      (map? config) (resolve-with-includes config root nil)
+                      (string? config) (load-config {:root root :config config})
                       (nil? config) (load-config {:root root})
                       :else (throw-invalid-config-arg!
                              ":config must be a config map, a path string, or nil" config))
@@ -490,18 +572,20 @@
                                                              :scope git-scope-spec
                                                              :context-specs context-specs
                                                              :load-graph-context? needs-graph?}))
-           fs-extracted (when (and (nil? extract-fn) (nil? git-scope-spec))
-                          (host-fs/extract-facts {:root root
-                                                  :ignore (:ignore resolved)
-                                                  :context-specs context-specs}))
-           base-extracted (when-not extract-fn
-                            (if git-extracted
-                              (cond-> {:files (:files git-extracted)
-                                       :contexts (:contexts git-extracted)
-                                       :changed-lines (:changed-lines git-extracted)}
-                                (some? (:all-files git-extracted))
-                                (assoc :all-files (:all-files git-extracted)))
-                              fs-extracted))
+           fs-opts {:root root
+                    :ignore (:ignore resolved)
+                    :context-specs context-specs}
+           extracted (cond
+                       extract-fn    nil
+                       git-extracted git-extracted
+                       (some? files) (host-fs/extract-named-file-facts
+                                      (assoc fs-opts
+                                             :files files
+                                             :load-graph-context? needs-graph?
+                                             :analyze-code? (facts/code-capabilities? capabilities)))
+                       :else         (host-fs/extract-facts fs-opts))
+           base-extracted (when extracted
+                            (select-keys extracted [:files :contexts :changed-lines :all-files]))
            code-facts (when (and base-extracted
                                  (facts/code-capabilities? capabilities))
                         (let [source-files (or (:all-files base-extracted)
@@ -514,9 +598,9 @@
                             :source-files source-files
                             :include-all? (or needs-graph? plugin-wants-code?)
                             :root root
-                            :snapshot-paths (:snapshot-paths git-extracted)
-                            :config-files (or (:snapshot-configs git-extracted)
-                                              (:ts-configs git-extracted))
+                            :snapshot-paths (:snapshot-paths extracted)
+                            :config-files (or (:snapshot-configs extracted)
+                                              (:ts-configs extracted))
                             :extractors extractors
                             :extractor-opts (merge extractor-opts
                                                    (into {}

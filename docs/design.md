@@ -113,12 +113,13 @@ Solon accepts configuration in either **JSON** (`solon.json`) or **EDN** (`solon
 
 - **Discovery:** When `--config` / `:config` is omitted, `api/load-config` checks `<root>/solon.json` and `<root>/solon.edn`. If both exist (or neither exists), loading fails closed with `:solon/invalid-config` (exit code `2`). Explicit paths dispatch by extension (`.json` or `.edn`).
 - **Selective Malli JSON decoding:** JSON files are parsed with `:key-fn identity` and decoded through `core.config.schema/decode-json-config` so known config maps and identifier maps decode to keywords/sets/qualified symbols, `:provider :headers` and `:provider :extra-body` preserve exact string keys, `:plugins[].config` and `:policy :config` recursively keywordize, and an optional top-level `"$schema"` string is validated and stripped. Decoding dispatches on JSON shape, never on validity, so a malformed value reaches `resolve-config` as written and is reported accurately. Content after the root JSON object is rejected.
+- **Included configs:** `:include-configs` names other config files under the root. `api.clj` finds and reads them; `core.config.includes/prepare` rewrites their paths to be relative to the root and moves each file's `:ignore` onto its rules (as `:solon/ignore`, applied by `selector/select-rule-files`); `resolve-config` then validates each file against the merged catalogs and contexts, so errors name the file. Nothing after `resolve-config` knows which file a rule came from.
 - **JSON Schema export:** The same Malli registry produces a deterministic Draft 2020-12 JSON Schema via `config/json-schema`, `config/json-schema-string`, `bb schema`, and `--print-schema`.
 
 ```lsc
 lsc-alpha universal
   title Solon config discovery and decoding
-  accDescr: Whenever a caller loads config, Solon resolves the target file path (failing closed on ambiguous solon.json and solon.edn), decodes JSON via the Malli schema when the extension is .json, and runs semantic validation before returning the canonical config map.
+  accDescr: Whenever a caller loads config, Solon resolves the target file path (failing closed on ambiguous solon.json and solon.edn), decodes JSON via the Malli schema when the extension is .json, and reads any included configs, and runs semantic validation before returning the canonical config map.
 
   actor caller as "Caller (CLI / Lib)"
   participant loader as "Config Loader"
@@ -128,6 +129,8 @@ lsc-alpha universal
   var loader.explicit_path: bool
   var loader.ambiguous: bool
   var loader.is_json: bool
+  var loader.has_includes: bool
+  var loader.includes_readable: bool
 
   activation on caller ->> loader: load_config(root, config_opt)
 
@@ -138,9 +141,13 @@ lsc-alpha universal
       loader ->> decoder: decode_json_config(raw_json_str_keys)
       decoder ->> loader: canonical_raw_map
     end
-    loader ->> validator: resolve_config(raw_map)
-    validator ->> loader: resolved_config
-    loader ->> caller: resolved_config
+    if loader: has_includes and not includes_readable
+      loader ->> caller: invalid_config(included_file)
+    else
+      loader ->> validator: resolve_config(raw_map, prepared_includes)
+      validator ->> loader: resolved_config
+      loader ->> caller: resolved_config
+    end
   end
 ```
 
@@ -148,6 +155,7 @@ lsc-alpha universal
 
 - Whenever a caller invokes `load_config(root, config_opt)` without an explicit path and both `solon.json` and `solon.edn` exist, the loader must fail closed with `invalid_config(ambiguous)`.
 - Otherwise, when the resolved config file is JSON (`.json`), the loader must parse with string keys intact and pass it through the Malli JSON decoder before handing the canonical raw map to `resolve_config`, returning the validated `resolved_config` to the caller.
+- When the config has `:include-configs` and any of those files is missing or unreadable, or a glob matches nothing, the loader must answer `invalid_config(included_file)` and never call `resolve_config`. Otherwise it must pass the prepared files along with the raw map. The chart shows the case where validation succeeds.
 
 ### Selector-Driven Question Rules
 
@@ -451,6 +459,41 @@ lsc-alpha universal
 - Whenever a run starts with graph-capable rules active, the host must load changed hunk ranges alongside the full surrounding Clojure files from the same filesystem or Git source and extract the normalized namespace, require, definition, and call graph.
 - Pure deterministic rules evaluate directly from those normalized facts without touching the cache or decision model.
 - For hybrid transitive graph rules in non-dry-run mode, each distinct reachable leaf node must pass through cache lookup and (on a miss with valid budget) decision-model evaluation; once leaf units settle, the pure graph propagator deterministically traces shortest paths from protected roots to tainted leaves and emits findings carrying the concrete dependency trace.
+
+### Barriers (`:graph` `:barrier`)
+
+A barrier is a function or file that a path may go through without being reported. A path is allowed when any node on it is a barrier, so barriers are removed from the graph and the ordinary shortest-path search finds whatever is left.
+
+- **Patterns only (`rules/plan-graph-rule`):** barriers are removed before leaves are chosen, so code reachable only through them costs no model calls.
+- **With a `:question` (`engine/graph_rule.cljc`):** patterns only choose candidates. The question is asked in a second phase, about candidates on a path from a root to a violating leaf.
+- **Failing closed:** only an evaluated answer that satisfies `:when` makes a barrier. A failed or skipped question leaves the path reported, and a failure is also an error. A symbol with several definitions matches `:calls` only if all of them call the guard.
+- **Adding units mid-run:** the collector learns of barrier units from `:solon/units-added`, which must come before any of them settles.
+- **Sharing calls:** barrier units carry a `:batch-key`, so rules asking about the same function share a call. For this, a batch closes only after all answers from the previous shared call are handed out (see `model_batch.cljc`).
+
+```lsc
+lsc-alpha universal
+  title Barrier question of a graph rule
+  accDescr: Whenever every leaf of a graph rule with a barrier question has settled, the propagator finds the candidate functions between the roots and violating leaves. If there are any, it announces them to the collector before starting them, waits until each settles, and only then reports paths that avoid every barrier.
+
+  participant leaves as "Leaf Units"
+  participant graph as "Graph Propagator"
+  participant collector as "Unit Collector"
+  participant barriers as "Barrier Units"
+
+  var graph.has_candidates: bool
+
+  activation on leaves ->> graph: last_leaf_settled
+
+  if graph: has_candidates
+    graph ->> collector: units_added(barrier_unit_ids)
+    graph ->> barriers: ask_barrier_question
+    barriers ->> graph: all_barrier_units_settled
+  end
+
+  graph ->> collector: unit_evaluated(findings_on_unblocked_paths)
+```
+
+Whenever the last leaf of such a rule settles, the propagator must report its findings to the collector. If there are candidates, it must first announce them, start them, and wait for all of them to settle.
 
 ### Custom Pavlov Plugin & Policy Router Seam
 

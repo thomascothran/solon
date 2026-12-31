@@ -13,8 +13,9 @@
    How a batch is formed:
      Units sharing a state carry a :batch-key and announce :solon/model-requested
      instead of calling the model. The batcher bthread runs at the lowest
-     bprogram priority (last in the ordered bthread vector), so it closes a batch
-     only when no lookup, budget check, or plugin can make further progress.
+     bprogram priority (last in the ordered bthread vector), and the closer it
+     spawns runs below that, so a batch closes only when no lookup, budget check,
+     or plugin can make further progress.
      There is deliberately no wait-for-all-siblings barrier: a plugin may hold
      one unit back until a sibling settles, which a barrier would deadlock."
   (:require [tech.thomascothran.pavlov.bthread :as b]
@@ -27,13 +28,21 @@
   #{:solon/unit-evaluated :solon/unit-skipped :solon/unit-failed})
 
 (def ^:private batcher-events
-  (conj unit-terminal-events :solon/model-requested))
+  (conj unit-terminal-events :solon/model-requested :solon/model-batch-closed))
 
 (defn- calls-model?
   [{:keys [rule extraction-error deterministic?]}]
   (and (contains? facts/supported-scopes (:scope rule))
        (nil? extraction-error)
        (not deterministic?)))
+
+(defn state-key
+  "Identifies the model and exact decision-model state UNIT's questions are asked with."
+  [{:keys [rule target content context]}]
+  [(:model rule)
+   (decisions/format-state {:target target
+                            :state content
+                            :context context})])
 
 (defn batch-keys
   "Return {unit-id batch-key} for the UNITS that share their model and exact
@@ -42,11 +51,7 @@
   [units]
   (->> units
        (filter calls-model?)
-       (group-by (fn [{:keys [rule target content context]}]
-                   [(:model rule)
-                    (decisions/format-state {:target target
-                                             :state content
-                                             :context context})]))
+       (group-by state-key)
        vals
        (filter next)
        (into {} (mapcat (fn [group]
@@ -247,10 +252,29 @@
     {:request #{(:event (first calls))} :wait-on batcher-events :hot true}
 
     (seq pending)
-    {:request #{{:type :solon/model-batch-closed}} :wait-on batcher-events :hot true}
+    {:wait-on batcher-events :hot true}
 
     :else
     {:wait-on batcher-events}))
+
+(defn- make-batch-closer-bthread
+  "Close the batch whenever a unit is waiting to be asked. Pavlov ranks a spawned
+   bthread just below its parent and above its parent's earlier children. The batcher
+   spawns this first, so it ranks below the bthreads handing out a shared call's
+   answers, and units added in response to those answers can still join one batch."
+  []
+  (b/scenario
+   [(fn [{:keys [event]}]
+      {:bid (if (= :solon/model-requested (:type event))
+              {:request #{{:type :solon/model-batch-closed}} :hot true}
+              {:wait-on #{:solon/model-requested}})
+       :next-step :current})]))
+
+(defn- start-batcher
+  "Step: spawn the closer and wait for the first unit."
+  [_]
+  {:bid {:wait-on batcher-events
+         :bthreads {::batch-closer (make-batch-closer-bthread)}}})
 
 (defn make-model-batcher-bthread
   "Collect :solon/model-requested units, close the batch once nothing else can
@@ -261,7 +285,7 @@
   ([] (make-model-batcher-bthread decisions/check-budget))
   ([budget-fn]
    (b/scenario
-    [{:wait-on batcher-events}
+    [start-batcher
      (fn [{:keys [event state]}]
        (let [call (first (:calls state))
              sent? (and (= :solon/evaluate-model (:type event))

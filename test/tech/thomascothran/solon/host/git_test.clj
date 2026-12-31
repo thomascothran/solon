@@ -123,6 +123,17 @@
         (is (some? ex) (str "Expected exception for " (pr-str bad)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
 
+(deftest repo-path-prefix-test
+  (with-temp-dir "solon-git-prefix-"
+    (fn [dir]
+      (fs/create-dirs (fs/path dir "services" "billing"))
+      (is (= "" (host-git/repo-path-prefix (str (fs/path dir "services"))))
+          "outside a Git repository")
+      (init-repo! dir)
+      (is (= "" (host-git/repo-path-prefix dir)))
+      (is (= "services/billing/"
+             (host-git/repo-path-prefix (str (fs/path dir "services" "billing"))))))))
+
 (deftest commit-scope-root-historical-merge-and-empty-test
   (with-temp-dir "solon-git-commit-"
     (fn [repo]

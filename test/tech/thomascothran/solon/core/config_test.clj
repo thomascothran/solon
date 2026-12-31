@@ -295,6 +295,31 @@
         (is (some? ex) (str "Expected invalid-config for " (pr-str bad-cfg)))
         (is (= :solon/invalid-config (:type (ex-data ex))))))))
 
+(deftest rule-model-and-provider-test
+  (let [question {:q {:type :noul :ask "Q?" :fail [:>= 0.8]}}
+        errors (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:errors (ex-data e)))))]
+    (testing "A rule may choose its own :model"
+      (is (= "typesafe/jev-1.16"
+             (get-in (config/resolve-config
+                      {:rules [{:id :r :files ["a.clj"] :model "typesafe/jev-1.16" :questions question}]})
+                     [:rules 0 :model])))
+      (is (= ["Rule #0 (:r) :model must be a non-blank string"]
+             (errors #(config/resolve-config
+                       {:rules [{:id :r :files ["a.clj"] :model :jev :questions question}]}))))
+      (is (contains? (get-in (config/json-schema) [:$defs "SemanticRule" :properties]) :model)))
+    (testing "A rule-level :provider is rejected rather than ignored"
+      (doseq [rule [{:id :r :files ["a.clj"] :questions question}
+                    {:id :r :files ["a.clj"] :graph {:edges :require} :questions question}
+                    {:id :r :files ["a.clj"] :check {:type :forbid-patterns :forbid ["x"]}}]
+              :let [errs (errors #(config/resolve-config {:rules [(assoc rule :provider {:type :mock})]}))]]
+        (is (= 1 (count errs)))
+        (is (re-find #":provider cannot be set on a rule; set it at the top level" (str (first errs)))))
+      (is (re-find #":provider cannot be set on a rule"
+                   (str (first (errors #(config/parse-json-string
+                                         (json/write-str {"rules" [{"id" "r" "files" ["a.clj"]
+                                                                   "provider" {"type" "mock"}
+                                                                   "questions" {"q" {"type" "noul" "ask" "Q?" "fail" [">=" 0.8]}}}]}))))))))))
+
 (deftest rule-calls-selector-config-test
   (testing "Valid :calls rules default :scope to :fn and allow :fn, :public-fn, and :docstring"
     (let [resolved (config/resolve-config

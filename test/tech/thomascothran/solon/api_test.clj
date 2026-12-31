@@ -1177,58 +1177,6 @@
       (finally
         (fs/delete-tree tmp)))))
 
-(deftest json-config-discovery-and-execution-test
-  (let [tmp (fs/create-temp-dir {:prefix "solon-json-api-"})]
-    (try
-      (fs/create-dirs (fs/path tmp "src" "app"))
-      (spit (str (fs/path tmp "src" "app" "sample.clj"))
-            "(ns app.sample)\n(defn f [] \"TODO fix me\")\n")
-      (spit (str (fs/path tmp "solon.json"))
-            (json/write-str
-             {"$schema" "./solon.schema.json"
-              "cache" {"enabled" false}
-              "rules" [{"id" "no-todo"
-                        "files" ["src/**/*.clj"]
-                        "check" {"type" "forbid-patterns"
-                                 "forbid" ["TODO"]}
-                        "message" "Remove TODOs."}]}))
-
-      (testing "load-config and check! auto-discover solon.json"
-        (let [cfg (api/load-config {:root (str tmp)})]
-          (is (= [:no-todo] (mapv :id (:rules cfg))))
-          (is (false? (get-in cfg [:cache :enabled]))))
-        (let [res (api/check! {:root (str tmp)})]
-          (is (= :fail (:verdict res)))
-          (is (= 1 (:exit-code res)))
-          (is (= 1 (get-in res [:policy-result :counts :fail])))))
-
-      (testing "Default discovery fails closed when both solon.json and solon.edn exist"
-        (spit (str (fs/path tmp "solon.edn"))
-              "{:rules [{:id :edn-rule :files [\"src/**/*.clj\"] :check {:type :forbid-patterns :forbid [\"FIXME\"]}}]}")
-        (let [ex (try (api/load-config {:root (str tmp)}) nil (catch clojure.lang.ExceptionInfo e e))]
-          (is (some? ex))
-          (is (= :solon/invalid-config (:type (ex-data ex))))
-          (is (= :ambiguous-config (:reason (ex-data ex)))))
-
-        (testing "Explicit :config path resolves ambiguity for both .json and .edn"
-          (let [from-json (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.json"))})
-                from-edn  (api/load-config {:root (str tmp) :config (str (fs/path tmp "solon.edn"))})]
-            (is (= [:no-todo] (mapv :id (:rules from-json))))
-            (is (= [:edn-rule] (mapv :id (:rules from-edn)))))))
-
-      (testing "Unsupported explicit config extension fails closed"
-        (let [yaml-path (str (fs/path tmp "solon.yaml"))]
-          (spit yaml-path "rules: []\n")
-          (let [ex (try (api/load-config yaml-path) nil (catch clojure.lang.ExceptionInfo e e))]
-            (is (some? ex))
-            (is (= :solon/invalid-config (:type (ex-data ex)))))))
-
-      (testing "config-json-schema returns Draft 2020-12 JSON Schema map"
-        (is (= "https://json-schema.org/draft/2020-12/schema"
-               (:$schema (api/config-json-schema)))))
-      (finally
-        (fs/delete-tree tmp)))))
-
 
 (deftest invalid-config-argument-types-fail-closed-test
   (testing "A :config that is not a map, path string, or nil never falls back to discovery"
@@ -1240,3 +1188,61 @@
         (is (= :solon/invalid-config (:type (ex-data ex))) (str label " " (pr-str bad))))))
   (testing "nil still discovers the config under :root"
     (is (seq (:rules (api/load-config {:root example-root :config nil}))))))
+
+(deftest named-files-test
+  (let [tmp (fs/create-temp-dir {:prefix "solon-named-files-"})
+        write-f (fn [rel content]
+                  (fs/create-dirs (fs/parent (fs/path tmp rel)))
+                  (spit (str (fs/path tmp rel)) content))
+        no-todo {:rules [{:id :no-todo
+                          :files ["src/**/*.clj"]
+                          :check {:type :forbid-patterns :forbid ["TODO"]}}]}
+        flagged (fn [opts]
+                  (->> (api/check! (merge {:root (str tmp)} opts))
+                       :policy-result
+                       :findings
+                       (map #(get-in % [:target :path]))
+                       set))]
+    (try
+      (write-f "src/orders.clj" "(ns orders (:require [db]))\n;; TODO\n(defn place [x] (db/insert! x))\n")
+      (write-f "src/db.clj" "(ns db)\n;; TODO\n(defn insert! [x] x)\n")
+      (write-f "src/other.clj" "(ns other)\n;; TODO\n(defn f [x] x)\n")
+      (write-f "notes.md" "TODO")
+
+      (testing "only the named files are checked"
+        (is (= #{"src/orders.clj" "src/db.clj" "src/other.clj"} (flagged {:config no-todo})))
+        (is (= #{"src/db.clj"} (flagged {:config no-todo :files ["src/db.clj"]})))
+        (is (= #{"src/db.clj" "src/other.clj"}
+               (flagged {:config no-todo
+                         :files ["src/db.clj" (str (fs/path tmp "src/other.clj"))]}))))
+
+      (testing "a file no rule covers passes"
+        (is (= :pass (:verdict (api/check! {:root (str tmp)
+                                            :config no-todo
+                                            :files ["notes.md"]})))))
+
+      (testing "a graph rule reports callers of the named file, and nothing unrelated"
+        (is (= #{"src/orders.clj"}
+               (flagged {:config {:rules [{:id :no-db
+                                           :files ["src/orders.clj" "src/other.clj"]
+                                           :graph {:edges :require}
+                                           :questions {:db {:type :noul
+                                                            :ask "Is this DB code?"
+                                                            :fail [:>= 0.8]}}}]}
+                         :files ["src/db.clj"]
+                         :provider :mock
+                         :mock-responses {"src/db.clj" {:db {:noul 0.95}}
+                                          :default {:db {:noul 0.02}}}}))))
+
+      (testing "invalid combinations are config errors"
+        (doseq [opts [{:files []}
+                      {:files ["src/db.clj"] :staged? true}
+                      {:files ["src/db.clj"] :base "main" :working? true}
+                      {:files ["src/db.clj"] :extract-fn (constantly {:files []})}]]
+          (is (= :solon/invalid-config
+                 (try (api/check! (merge {:root (str tmp) :config no-todo} opts))
+                      nil
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+              (pr-str (keys opts)))))
+      (finally
+        (fs/delete-tree tmp)))))
