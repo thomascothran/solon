@@ -467,6 +467,7 @@ A barrier is a function or file that a path may go through without being reporte
 - **Patterns only (`rules/plan-graph-rule`):** barriers are removed before leaves are chosen, so code reachable only through them costs no model calls.
 - **With a `:question` (`engine/graph_rule.cljc`):** patterns only choose candidates. The question is asked in a second phase, about candidates on a path from a root to a violating leaf.
 - **Failing closed:** only an evaluated answer that satisfies `:when` makes a barrier. A failed or skipped question leaves the path reported, and a failure is also an error. A symbol with several definitions matches `:calls` only if all of them call the guard.
+- **Reporting answers:** a finding's `:barrier` holds the answers for the functions on its path, or no `:answer` where the question failed.
 - **Adding units mid-run:** the collector learns of barrier units from `:solon/units-added`, which must come before any of them settles.
 - **Sharing calls:** barrier units carry a `:batch-key`, so rules asking about the same function share a call. For this, a batch closes only after all answers from the previous shared call are handed out (see `model_batch.cljc`).
 

@@ -49,6 +49,14 @@
        (map (fn [[k v]] (str k " -> " (format-answer v))))
        (str/join ", ")))
 
+(defn- format-barrier
+  "The answers that kept a graph finding's path from being allowed."
+  [{:keys [asked]}]
+  (->> asked
+       (map (fn [{:keys [label answer]}]
+              (str label " -> " (if answer (format-answer answer) "no answer"))))
+       (str/join ", ")))
+
 (defn- severity-rank
   [sev]
   (case sev
@@ -200,14 +208,16 @@
     :else nil))
 
 (defn- format-finding
-  [{:keys [severity target message] :as finding}]
+  [{:keys [severity target message barrier] :as finding}]
   (let [tag (str "[" (str/upper-case (name severity)) "]")
         loc (format-target-location target)
         id-label (format-finding-id-label finding)
         detail (format-finding-detail-terminal finding)]
     (cond-> (str tag " " loc " (" id-label ")\n"
                  "  " message)
-      detail (str "\n  " detail))))
+      detail (str "\n  " detail)
+      barrier (str "\n  Barrier question: " (format-barrier barrier)
+                   " | Gate: " (pr-str (:predicate barrier))))))
 
 (defn- format-error
   [{:keys [type target rule-id message]}]
@@ -268,12 +278,15 @@
       (str "`" (md-escape-cell path+loc) "`"))))
 
 (defn- format-finding-detail-md
-  [{:keys [answer answers predicate trace evidence]}]
+  [{:keys [answer answers predicate trace evidence barrier]}]
   (cond
     (seq trace)
     (str "Trace: " (str/join " -> " trace)
          (when (seq answers)
-           (str " (" (format-answers-map answers) ")")))
+           (str " (" (format-answers-map answers) ")"))
+         (when barrier
+           (str "; barrier question: " (format-barrier barrier)
+                " (gate `" (pr-str (:predicate barrier)) "`)")))
 
     answer
     (str (format-answer answer) " (gate `" (pr-str predicate) "`)")

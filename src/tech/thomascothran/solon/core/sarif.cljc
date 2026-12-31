@@ -141,14 +141,15 @@
 
 (defn- result
   [path-prefix rule-index
-   {:keys [rule-id question-id check-type severity message target trace trace-steps answer answers]}
+   {:keys [rule-id question-id check-type severity message target trace trace-steps answer answers barrier]}
    fingerprint]
   (let [properties (cond-> {}
                      question-id (assoc :questionId question-id)
                      check-type (assoc :checkType check-type)
                      answer (assoc :answer answer)
                      (seq answers) (assoc :answers answers)
-                     (seq trace) (assoc :trace trace))]
+                     (seq trace) (assoc :trace trace)
+                     barrier (assoc :barrier barrier))]
     (cond-> {:ruleId (id-str rule-id)
              :ruleIndex (get rule-index rule-id)
              :level (level severity)

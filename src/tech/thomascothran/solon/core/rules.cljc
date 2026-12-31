@@ -882,20 +882,35 @@
                                   :barrier-node-id nid))))
               (sort candidates))))))
 
-(defn barrier-ids
+(defn- barrier-ids
   "The nodes whose BARRIER-RESULTS, {node-id {:findings [...]}}, make them barriers.
    A node whose question was skipped or failed has no result, so it is not one."
   [barrier-results]
   (into #{} (keep (fn [[nid {:keys [findings]}]] (when (seq findings) nid))) barrier-results))
 
+(defn- barrier-report
+  "Why no node on PATH was a barrier: the :predicate their answers had to satisfy,
+   and each node :asked about, in path order. A node whose question was skipped or
+   failed has no :answer. Nil when no node on PATH was asked about."
+  [{:keys [graph barrier-check]} barrier-results path]
+  (when-let [asked (seq (filter (:candidates barrier-check #{}) path))]
+    {:predicate (get-in barrier-check [:rule :questions :barrier :fail])
+     :asked (mapv (fn [nid]
+                    (let [answer (get-in barrier-results [nid :answers :barrier])]
+                      (cond-> {:label (node-label (:nodes graph) nid)}
+                        answer (assoc :answer answer))))
+                  asked)}))
+
 (defn propagate-graph-rule
   "Deterministically propagate tainted leaf classifications through the planned
    dependency graph back to in-scope protected roots, along the shortest path that
-   avoids every node in BLOCKED.
-   LEAF-RESULTS is {leaf-node-id -> {:findings [...] :answers {...}}}."
-  ([plan leaf-results] (propagate-graph-rule plan leaf-results #{}))
-  ([{:keys [rule graph roots]} leaf-results blocked]
+   avoids every barrier.
+   LEAF-RESULTS is {leaf-node-id -> {:findings [...] :answers {...}}}, and
+   BARRIER-RESULTS is the same for the units of barrier-units."
+  ([plan leaf-results] (propagate-graph-rule plan leaf-results {}))
+  ([{:keys [rule graph roots] :as plan} leaf-results barrier-results]
    (let [rule-id (:id rule)
+         blocked (barrier-ids barrier-results)
          graph-spec (:graph rule)
          include-self? (if (contains? graph-spec :include-self) (:include-self graph-spec) true)
          max-depth (:max-depth graph-spec)
@@ -918,25 +933,27 @@
                                                  (:location root-node))
                                      target (cond-> base-target
                                               eff-loc (assoc :location eff-loc))
+                                     barrier (barrier-report plan barrier-results path)
                                      leaf-finding (first (sort-by #(if (= :fail (:severity %)) 0 1)
                                                                   (:findings taint)))
                                      sev (:severity taint)]
-                                 {:rule-id rule-id
-                                  :question-id nil
-                                  :graph-rule? true
-                                  :target target
-                                  :severity sev
-                                  :trace trace
-                                  :trace-steps (trace-steps nodes adj path)
-                                  :predicate (or (:predicate leaf-finding) graph-spec)
-                                  :answers (:answers taint)
-                                  :leaf (cond-> {:path (:path leaf-node)
-                                                 :node-id target-nid
-                                                 :severity sev}
-                                          (:symbol leaf-node) (assoc :symbol (:symbol leaf-node)))
-                                  :message (or (:message rule)
-                                               (str "Transitive dependency violation ("
-                                                    (str/join " -> " trace) ")."))})))))
+                                 (cond-> {:rule-id rule-id
+                                          :question-id nil
+                                          :graph-rule? true
+                                          :target target
+                                          :severity sev
+                                          :trace trace
+                                          :trace-steps (trace-steps nodes adj path)
+                                          :predicate (or (:predicate leaf-finding) graph-spec)
+                                          :answers (:answers taint)
+                                          :leaf (cond-> {:path (:path leaf-node)
+                                                         :node-id target-nid
+                                                         :severity sev}
+                                                  (:symbol leaf-node) (assoc :symbol (:symbol leaf-node)))
+                                          :message (or (:message rule)
+                                                       (str "Transitive dependency violation ("
+                                                            (str/join " -> " trace) ")."))}
+                                   barrier (assoc :barrier barrier)))))))
                    (sort-by (fn [f]
                               [(if (= :fail (:severity f)) 0 1)
                                (count (:trace f))

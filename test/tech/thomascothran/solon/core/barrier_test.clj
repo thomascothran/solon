@@ -16,6 +16,7 @@
             [tech.thomascothran.solon.core.engine.provider :as provider]
             [tech.thomascothran.solon.core.engine.reporter :as engine-reporter]
             [tech.thomascothran.solon.core.engine.single-bid :as single-bid]
+            [tech.thomascothran.solon.core.report :as report]
             [tech.thomascothran.solon.core.rules :as rules]))
 
 ;; ---------------------------------------------------------------------------
@@ -63,10 +64,12 @@
 (defn- violating [& ids]
   (into {} (map (fn [id] [id {:findings [{:severity :fail}]}])) ids))
 
+(defn- violating* [ids] (apply violating ids))
+
 (defn- traces
   ([p leaves] (traces p leaves #{}))
   ([p leaves blocked]
-   (mapv :trace (rules/propagate-graph-rule p leaves blocked))))
+   (mapv :trace (rules/propagate-graph-rule p leaves (violating* blocked)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic barriers
@@ -233,6 +236,44 @@
         (is (= :fail (:verdict result)))
         (is (= [:solon/provider-error] (map :type (:errors result))))
         (is (= 1 (count (:findings result))))))))
+
+(deftest barrier-answers-are-reported-test
+  (let [db {["db/write" "DB?"] 0.95}
+        outcome (fn [barrier answer]
+                  (:result (run [(rule :call barrier)] diamond answer)))
+        near-miss (probabilities (assoc db
+                                        ["svc/guarded" "Boundary?"] 0.9
+                                        ["svc/open" "Boundary?"] 0.72))
+        lines #(str/split-lines (report/format-terminal %))]
+    (testing "a finding carries the answers for its own path, in path order"
+      (is (= [{:predicate [:>= 0.8]
+               :asked [{:label "web/save" :answer {:type :noul :noul 0.05}}
+                       {:label "svc/open" :answer {:type :noul :noul 0.72}}
+                       {:label "db/write" :answer {:type :noul :noul 0.05}}]}]
+             (map :barrier (:findings (outcome {:question boundary} near-miss))))))
+    (testing "every format shows them, for the functions asked about"
+      (let [result (outcome {:ns ["svc"] :question boundary} near-miss)]
+        (is (some #{"  Barrier question: svc/open -> noul=0.72 | Gate: [:>= 0.8]"} (lines result)))
+        (is (str/includes? (report/format-markdown result)
+                           "; barrier question: svc/open -> noul=0.72 (gate `[:>= 0.8]`)"))
+        (is (= {:predicate [">=" 0.8]
+                :asked [{:label "svc/open" :answer {:type "noul" :noul 0.72}}]}
+               (get-in (json/read-str (report/format-sarif result))
+                       [:runs 0 :results 0 :properties :barrier])))))
+    (testing "a failed question is shown as having no answer"
+      (let [result (outcome {:ns ["svc"] :question boundary}
+                            (fn [[_ ask :as k]] (when-not (= "Boundary?" ask)
+                                                  ((probabilities db) k))))
+            [_ service _] (:trace (first (:findings result)))]
+        (is (= [[{:label service}]] (map (comp :asked :barrier) (:findings result))))
+        (is (some #{(str "  Barrier question: " service " -> no answer | Gate: [:>= 0.8]")}
+                  (lines result)))))
+    (testing "nothing is shown when no function on the path was asked about"
+      (doseq [barrier [{:names ["guarded"]} {:names ["guarded"] :question boundary}]
+              :let [result (outcome barrier near-miss)]]
+        (is (= [["web/save" "svc/open" "db/write"]] (map :trace (:findings result))))
+        (is (not-any? :barrier (:findings result)))
+        (is (not-any? #(str/includes? % "Barrier") (lines result)))))))
 
 (deftest barrier-questions-share-calls-test
   (let [{:keys [asked]} (run [(rule :call {:question boundary})

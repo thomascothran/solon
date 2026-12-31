@@ -368,6 +368,13 @@ Use a `:question` when a pattern can't identify approved code:
 
 Solon asks it only after finding a violation, and only about matching functions between the checked code and the violation. If the question fails, the function is not a barrier, and the run reports the error.
 
+Each finding shows the answers for the functions on its path, so you can see how close they came:
+
+```
+Trace: app.web/remove -> app.service/remove -> app.db/delete! | Leaf answers: :db -> noul=0.99
+Barrier question: app.service/remove -> noul=0.07 | Gate: [:>= 0.8]
+```
+
 ### Custom Pavlov Plugins & Policy Routers
 
 Register custom Pavlov bthreads under `:plugins` and a custom policy router under `:policy` in `solon.edn` (qualified symbols resolved via `requiring-resolve`, failing closed with exit code `2` if unresolvable) or programmatically via `:plugins` / `:policy-fn` in `solon/check!`:

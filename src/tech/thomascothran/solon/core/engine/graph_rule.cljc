@@ -81,7 +81,7 @@
       {:bid await-unit-bid :state state :next-step :current}
       {:bid {:request #{(summary-event plan summary-target
                                        (rules/propagate-graph-rule
-                                        plan leaf-results (rules/barrier-ids results)))}
+                                        plan leaf-results results))}
              :hot true}
        :state state})))
 
